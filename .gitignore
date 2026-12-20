@@ -1,1 +1,6 @@
 agent/config.json
+
+.venv/
+__pycache__/
+agent/agent_state.db*
+agent/test_logs/

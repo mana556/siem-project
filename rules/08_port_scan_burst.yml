@@ -1,0 +1,12 @@
+# rules/08_port_scan_burst.yml
+id: RULE-008
+title: Multi-Port Service Discovery
+severity: medium
+mitre_tactic: TA0007
+mitre_name: Discovery
+source_tool: scanner
+condition:
+  event_type: connection_attempt
+  distinct_ports_threshold: 15
+  window_seconds: 30
+description: Detects rapid connection attempts across multiple ports from one source IP.

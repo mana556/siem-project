@@ -1,0 +1,13 @@
+# rules/01_ssh_bruteforce.yml
+id: RULE-001
+title: SSH Brute Force Attempt
+severity: high
+mitre_tactic: TA0006
+mitre_name: Credential Access
+source_tool: hydra
+condition:
+  event_type: auth_failure
+  service: ssh
+  threshold: 10
+  window_seconds: 60
+description: Triggers on repeated failed SSH authentication attempts indicative of Hydra brute-forcing.

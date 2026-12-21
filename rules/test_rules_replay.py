@@ -1,0 +1,176 @@
+import glob
+from collections import defaultdict
+import httpx
+import yaml
+
+INGEST_URL = "http://127.0.0.1:8000/ingest"
+
+
+def load_rules(path="rules/*.yml"):
+    rules = []
+    for file in sorted(glob.glob(path)):
+        with open(file, "r", encoding="utf-8") as f:
+            data = yaml.safe_load(f)
+        if not isinstance(data, dict) or "condition" not in data:
+            print(f"Skipping invalid/empty rule file: {file}")
+            continue
+        rules.append(data)
+    return rules
+
+
+def build_lab_events():
+    events = []
+
+    # Hydra SSH brute-force (10+ auth_failure on ssh -> RULE-001)
+    for i in range(12):
+        events.append({
+            "source_ip": "192.168.1.50",
+            "event_type": "auth_failure",
+            "service": "ssh",
+            "message": f"Failed password for root from 192.168.1.50 port {40000 + i} ssh2",
+        })
+
+    # Hydra HTTP login brute-force (15+ POST 401/403 -> RULE-002)
+    for _ in range(16):
+        events.append({
+            "source_ip": "192.168.1.50",
+            "event_type": "http_request",
+            "method": "POST",
+            "status_code": 401,
+            "path": "/login",
+            "user_agent": "Mozilla/5.0 (Hydra)",
+        })
+
+    # Nikto User-Agent + sensitive path probe -> RULE-003 & RULE-005
+    for path in ["/.env", "/.git/HEAD", "/admin", "/phpmyadmin"]:
+        events.append({
+            "source_ip": "192.168.1.60",
+            "event_type": "http_request",
+            "method": "GET",
+            "status_code": 403,
+            "path": path,
+            "user_agent": "Mozilla/5.00 (Nikto/2.5.0)",
+        })
+
+    # Nikto 404 burst (25+ 404s -> RULE-004)
+    for i in range(26):
+        events.append({
+            "source_ip": "192.168.1.60",
+            "event_type": "http_request",
+            "method": "GET",
+            "status_code": 404,
+            "path": f"/nonexistent_{i}",
+            "user_agent": "Mozilla/5.00 (Nikto/2.5.0)",
+        })
+
+    # Hydra FTP brute-force (10+ auth_failure on ftp -> RULE-006)
+    for i in range(12):
+        events.append({
+            "source_ip": "192.168.1.50",
+            "event_type": "auth_failure",
+            "service": "ftp",
+            "message": f"FTP login failed for anonymous from 192.168.1.50:{50000 + i}",
+        })
+
+    # HTTP method enumeration (5+ OPTIONS/TRACE/PUT/DELETE -> RULE-007)
+    methods = ["OPTIONS", "TRACE", "PUT", "DELETE", "OPTIONS", "TRACE"]
+    for method in methods:
+        events.append({
+            "source_ip": "192.168.1.60",
+            "event_type": "http_request",
+            "method": method,
+            "status_code": 405,
+            "path": "/",
+            "user_agent": "Mozilla/5.00 (Nikto/2.5.0)",
+        })
+
+    # Multi-port service discovery (15+ distinct ports -> RULE-008)
+    for port in range(1, 21):
+        events.append({
+            "source_ip": "192.168.1.70",
+            "event_type": "connection_attempt",
+            "dst_port": port,
+            "message": f"Connection attempt from 192.168.1.70 to port {port}",
+        })
+
+    return events
+
+
+def evaluate_rules(rules, events):
+    alerts = []
+    for rule in rules:
+        cond = rule["condition"]
+        matches = 0
+        ports_by_ip = defaultdict(set)
+
+        for ev in events:
+            if ev.get("event_type") != cond.get("event_type"):
+                continue
+            if "service" in cond and ev.get("service") != cond["service"]:
+                continue
+            if "method" in cond:
+                allowed = cond["method"] if isinstance(cond["method"], list) else [cond["method"]]
+                if ev.get("method") not in allowed:
+                    continue
+            if "status_code" in cond and ev.get("status_code") not in cond["status_code"]:
+                continue
+            if (
+                "user_agent_contains" in cond
+                and cond["user_agent_contains"].lower() not in ev.get("user_agent", "").lower()
+            ):
+                continue
+            if "path_contains" in cond and not any(p in ev.get("path", "") for p in cond["path_contains"]):
+                continue
+
+            matches += 1
+            if "dst_port" in ev and "source_ip" in ev:
+                ports_by_ip[ev["source_ip"]].add(ev["dst_port"])
+
+        triggered = False
+        detail = f"matched {matches} events"
+
+        if "distinct_ports_threshold" in cond:
+            max_ports = max((len(ports) for ports in ports_by_ip.values()), default=0)
+            if max_ports >= cond["distinct_ports_threshold"]:
+                triggered = True
+                detail = f"matched {matches} events across {max_ports} distinct ports"
+        else:
+            threshold = cond.get("threshold", 1)
+            if matches >= threshold:
+                triggered = True
+
+        if triggered:
+            alerts.append({
+                "rule_id": rule["id"],
+                "title": rule["title"],
+                "mitre_tactic": rule["mitre_tactic"],
+                "severity": rule["severity"],
+                "detail": detail,
+            })
+    return alerts
+
+
+def main():
+    rules = load_rules()
+    print(f"Loaded {len(rules)} rules from rules/")
+
+    events = build_lab_events()
+    sent = 0
+    with httpx.Client(timeout=5.0) as client:
+        for ev in events:
+            r = client.post(INGEST_URL, json=ev)
+            if r.status_code in (200, 202):
+                sent += 1
+    print(f"Replayed {sent}/{len(events)} events to {INGEST_URL}\n")
+
+    alerts = evaluate_rules(rules, events)
+    print(f"Triggered Alerts ({len(alerts)}):")
+    for a in alerts:
+        print(
+            f"  [{a['severity'].upper()}] {a['rule_id']} ({a['mitre_tactic']}) "
+            f"- {a['title']} ({a['detail']})"
+        )
+
+
+if __name__ == "__main__":
+    main()

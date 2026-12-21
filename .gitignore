@@ -4,3 +4,6 @@ agent/config.json
 __pycache__/
 agent/agent_state.db*
 agent/test_logs/
+*.db
+*.db-shm
+*.db-wal

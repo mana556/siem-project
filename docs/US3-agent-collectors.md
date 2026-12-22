@@ -164,7 +164,15 @@ Copy-Item agent\config.example.json agent\config.json
 New-Item -ItemType Directory agent\test_logs -Force
 New-Item agent\test_logs\auth.log -ItemType File -Force
 pip install -r receiver/requirements.txt
+```
+For this Windows simulated-log test, set `sources` in `agent\config.json` to:
+```json
+"sources": [
+  {"name": "auth.log", "path": "test_logs/auth.log"}
+]
+```
 
+```powershell
 # Terminal 1 - the Host
 uvicorn receiver.app:app --host 127.0.0.1 --port 8000
 
@@ -182,7 +190,7 @@ python agent\check_gaps.py
 ```bash
 sudo usermod -aG adm $USER        # permission to read /var/log (log out and in again)
 cp agent/config.example.json agent/config.json
-# edit agent/config.json: agent_id, host_url (Host Tailscale IP), sources (real log paths)
+# edit agent/config.json: agent_id and host_url (Host Tailscale IP); keep the source names as shown
 python3 agent/agent.py
 ```
 Generate real events: `ssh fakeuser@localhost` (wrong password), `curl http://localhost/does-not-exist`, `logger "hello"`.

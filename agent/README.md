@@ -36,6 +36,12 @@ mkdir agent\test_logs
 type nul > agent\test_logs\auth.log
 pip install -r receiver\requirements.txt
 ```
+For the Windows simulated-log demo, set `sources` in `agent\config.json` to:
+```json
+"sources": [
+  {"name": "auth.log", "path": "test_logs/auth.log"}
+]
+```
 Open port 8000 for the Kali VM (PowerShell **as Administrator**, once):
 ```powershell
 New-NetFirewallRule -DisplayName "SIEM receiver 8000" -Direction Inbound -Protocol TCP -LocalPort 8000 -Action Allow
@@ -104,7 +110,7 @@ nano config.json
   "request_timeout": 5
 }
 ```
-(Remove the `web` line if Apache is not installed.)
+(Set `host_url` to the PC's reachable address. Remove the `web` line if Apache is not installed. Keep each `name` exactly as shown; the receiver only accepts `auth.log`, `syslog`, `web`, `windows`, or `app`.)
 
 **Kali side (each demo)**
 ```bash

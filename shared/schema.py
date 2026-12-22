@@ -4,7 +4,7 @@ from dataclasses import dataclass, asdict
 from datetime import datetime
 
 REQUIRED_FIELDS = ["agent_id", "seq", "ts_utc", "source", "raw_msg"]
-ALLOWED_SOURCES = {"auth.log", "syslog", "web", "windows", "app"}
+ALLOWED_SOURCES = {"auth.log", "syslog", "web", "windows", "app", "apache2", "apache_access"}
 
 
 @dataclass

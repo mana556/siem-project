@@ -7,7 +7,7 @@ BASE = os.path.dirname(os.path.abspath(__file__))
 DEFAULTS = {
     "agent_id": socket.gethostname(),
     "host_url": "http://127.0.0.1:8000/ingest",
-    "sources": [{"name": "auth", "path": "test_logs/auth.log"}],
+    "sources": [{"name": "auth.log", "path": "test_logs/auth.log"}],
     "state_db": "agent_state.db",
     "batch_size": 50,
     "backoff_min": 1,

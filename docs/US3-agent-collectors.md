@@ -93,18 +93,18 @@ It answers **202** when the event is queued, **503** when its queue is full, **4
 ```json
 {
   "host": "malek-pc",
-  "source": "auth",
+  "source": "auth.log",
   "severity": "info",
   "payload": {
     "agent_id": "malek-pc",
     "seq": 42,
     "ts_utc": "2026-12-20T21:40:01.123456Z",
-    "source": "auth",
+    "source": "auth.log",
     "raw_msg": "Dec 20 21:40:01 kali sshd[1234]: Failed password for fakeuser from 10.0.0.5 port 51214 ssh2"
   }
 }
 ```
-The US1 fields (`agent_id`, `seq`, `ts_utc`, `source`, `raw_msg`) are placed inside `payload` so the receiver stores them. The agent sends the **raw line** and does not parse it.
+The US1 fields (`agent_id`, `seq`, `ts_utc`, `source`, `raw_msg`) are placed inside `payload` so the receiver can validate them with `shared/schema.py` before storing them. The agent sends the **raw line** and does not parse it. The `source` value must be one of `auth.log`, `syslog`, `web`, `windows`, or `app`.
 
 ---
 
@@ -128,9 +128,9 @@ Waiting time: starts at `backoff_min` (1 s), **doubles** after each failure (1, 
   "agent_id": "kali-yourname",
   "host_url": "http://127.0.0.1:8000/ingest",
   "sources": [
-    {"name": "auth", "path": "/var/log/auth.log"},
+    {"name": "auth.log", "path": "/var/log/auth.log"},
     {"name": "syslog", "path": "/var/log/syslog"},
-    {"name": "apache_access", "path": "/var/log/apache2/access.log"}
+    {"name": "web", "path": "/var/log/apache2/access.log"}
   ],
   "state_db": "agent_state.db",
   "batch_size": 50,

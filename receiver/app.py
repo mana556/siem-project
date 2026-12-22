@@ -7,6 +7,7 @@ from fastapi import FastAPI, HTTPException, status
 from pydantic import BaseModel, Field
 
 from receiver.db import get_stats, init_db, insert_batch
+from shared.schema import REQUIRED_FIELDS, validate as validate_agent_event
 
 MAX_QUEUE_SIZE = 10_000
 BATCH_SIZE = 100
@@ -74,12 +75,22 @@ async def health():
 
 @app.post("/ingest", status_code=status.HTTP_202_ACCEPTED)
 async def ingest(event: EventIn):
+    payload = event.payload
+    if any(field in payload for field in REQUIRED_FIELDS):
+        try:
+            payload = validate_agent_event(payload).to_dict()
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=str(exc),
+            ) from exc
+
     record = {
         "received_at": datetime.now(timezone.utc).isoformat(),
         "host": event.host,
         "source": event.source,
         "severity": event.severity,
-        "payload": event.payload,
+        "payload": payload,
     }
     try:
         event_queue.put_nowait(record)

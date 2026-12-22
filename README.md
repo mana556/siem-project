@@ -1,5 +1,21 @@
 # SIEM Project
 
+## Architecture & Component Pipeline
+
+```
+[ Agents (Kali/Windows) ] ──(Tailscale / HTTP POST)──> [ Receiver FastAPI (/ingest) ]
+                                                                 │
+                                                   [ In-Memory Async Queue ]
+                                                                 │
+                                                        [ SQLite WAL Database ]
+                                                                 │
+                                                 [ Enrichment & Deduplication ]
+                                                 ([receiver/enrich.py](receiver/enrich.py))
+                                                                 │
+                                                   [ MITRE ATT&CK Detection Rules ]
+                                                   ([rules/](rules/) & [test_rules_replay.py](rules/test_rules_replay.py))
+```
+
 ## User stories and implementation status
 
 ### US1 - Tailgate LAN + shared JSON schema
@@ -9,7 +25,7 @@
 - Done:
   - Shared event contract and validation rules exist in [shared/schema.py](shared/schema.py).
   - Agent events include `agent_id`, `seq`, `ts_utc`, `source`, and `raw_msg`.
-  - Agent and receiver components support HTTP communication on a LAN or localhost.
+  - Agent and receiver components support HTTP communication over Tailscale / LAN / localhost.
 
 ### US2 - Async queue receiver + real-time DB
 
@@ -34,6 +50,15 @@
   - Spool rows are deleted only after HTTP 200/202 acknowledgement.
   - Complete-line and restart behavior are covered by focused tests (`python agent/test_*.py`).
   - Unified agent entry point [agent/agent.py](agent/agent.py) starts configuration, collectors, and sender together.
+  - Successfully verified live across a distributed environment (Kali Linux agent ➔ Tailscale ➔ Windows host receiver).
+
+### US4 - Enrichment, GeoIP & Alert Deduplication
+
+**Status: Satisfied**
+
+- Done:
+  - GeoIP lookup, private/Tailscale IP handling, and raw message IP extraction in [receiver/enrich.py](receiver/enrich.py).
+  - `AlertDeduplicator` suppresses repeated alerts with the same rule and source IP inside a configurable time window (60s).
 
 ### US5 - 8+ MITRE ATT&CK YAML detection rules
 

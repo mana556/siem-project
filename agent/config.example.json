@@ -2,7 +2,7 @@
   "agent_id": "kali-yourname",
   "host_url": "http://127.0.0.1:8000/ingest",
   "sources": [
-    {"name": "auth", "path": "test_logs/auth.log"}
+    {"name": "auth.log", "path": "test_logs/auth.log"}
   ],
   "state_db": "agent_state.db",
   "batch_size": 50,

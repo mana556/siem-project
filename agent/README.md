@@ -93,9 +93,9 @@ nano config.json
   "agent_id": "kali-yourname",
   "host_url": "http://10.0.2.2:8000/ingest",
   "sources": [
-    {"name": "auth",          "path": "/var/log/auth.log"},
+    {"name": "auth.log",      "path": "/var/log/auth.log"},
     {"name": "syslog",        "path": "/var/log/syslog"},
-    {"name": "apache_access", "path": "/var/log/apache2/access.log"}
+    {"name": "web",           "path": "/var/log/apache2/access.log"}
   ],
   "state_db": "agent_state.db",
   "batch_size": 50,
@@ -104,7 +104,7 @@ nano config.json
   "request_timeout": 5
 }
 ```
-(Remove the `apache_access` line if Apache is not installed.)
+(Remove the `web` line if Apache is not installed.)
 
 **Kali side (each demo)**
 ```bash

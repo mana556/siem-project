@@ -39,7 +39,7 @@ def validate(data: dict) -> Event:
     except ValueError:
         raise ValueError("ts_utc must be an ISO 8601 UTC timestamp, e.g. 2026-12-21T14:03:22Z")
 
-    if data["source"] not in ALLOWED_SOURCES:
+    if not isinstance(data["source"], str) or data["source"] not in ALLOWED_SOURCES:
         raise ValueError(f"unknown source: {data['source']}")
 
     if not isinstance(data["raw_msg"], str):

@@ -1,0 +1,13 @@
+# rules/03_nikto_user_agent.yml
+id: RULE-003
+title: Nikto Scanner User-Agent Detected
+severity: medium
+mitre_tactic: TA0043
+mitre_name: Reconnaissance
+source_tool: nikto
+condition:
+  event_type: http_request
+  user_agent_contains: "Nikto"
+  threshold: 1
+  window_seconds: 60
+description: Flags HTTP requests advertising the Nikto scanner signature.

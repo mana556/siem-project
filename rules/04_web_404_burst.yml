@@ -1,0 +1,13 @@
+# rules/04_web_404_burst.yml
+id: RULE-004
+title: Web Directory Scan (404 Burst)
+severity: medium
+mitre_tactic: TA0043
+mitre_name: Reconnaissance
+source_tool: nikto
+condition:
+  event_type: http_request
+  status_code: [404]
+  threshold: 25
+  window_seconds: 60
+description: Identifies high-volume 404 responses typical of automated web scanners.

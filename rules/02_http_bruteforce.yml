@@ -1,0 +1,14 @@
+# rules/02_http_bruteforce.yml
+id: RULE-002
+title: HTTP Login Brute Force
+severity: high
+mitre_tactic: TA0006
+mitre_name: Credential Access
+source_tool: hydra
+condition:
+  event_type: http_request
+  method: POST
+  status_code: [401, 403]
+  threshold: 15
+  window_seconds: 60
+description: Detects repeated unauthorized HTTP POST login attempts.

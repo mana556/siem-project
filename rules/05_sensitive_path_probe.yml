@@ -1,0 +1,13 @@
+# rules/05_sensitive_path_probe.yml
+id: RULE-005
+title: Sensitive Web Path Probing
+severity: high
+mitre_tactic: TA0043
+mitre_name: Reconnaissance
+source_tool: nikto
+condition:
+  event_type: http_request
+  path_contains: ["/.env", "/.git", "/admin", "/phpmyadmin"]
+  threshold: 3
+  window_seconds: 60
+description: Alerts on repeated requests targeting sensitive configuration or admin paths.

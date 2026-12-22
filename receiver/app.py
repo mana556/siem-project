@@ -7,6 +7,7 @@ from fastapi import FastAPI, HTTPException, status
 from pydantic import BaseModel, Field
 
 from receiver.db import get_stats, init_db, insert_batch
+from receiver.enrich import enrich_event, AlertDeduplicator
 from shared.schema import REQUIRED_FIELDS, validate as validate_agent_event
 
 MAX_QUEUE_SIZE = 10_000
@@ -22,6 +23,7 @@ class EventIn(BaseModel):
 
 
 event_queue: asyncio.Queue[Dict[str, Any]] = asyncio.Queue(maxsize=MAX_QUEUE_SIZE)
+deduplicator = AlertDeduplicator(window_seconds=60)
 
 
 async def db_writer(conn) -> None:
@@ -85,13 +87,20 @@ async def ingest(event: EventIn):
                 detail=str(exc),
             ) from exc
 
+    # Enrich event with IP extraction and GeoIP
+    enriched_payload = enrich_event(payload) if isinstance(payload, dict) else payload
+
     record = {
         "received_at": datetime.now(timezone.utc).isoformat(),
         "host": event.host,
         "source": event.source,
         "severity": event.severity,
-        "payload": payload,
+        "payload": enriched_payload,
     }
+    
+    # Print live incoming events with enrichment to host output
+    print(f"[INGEST] agent_id={enriched_payload.get('agent_id')} seq={enriched_payload.get('seq')} source={enriched_payload.get('source')} src_ip={enriched_payload.get('src_ip')} country={enriched_payload.get('geo_country')} | msg={enriched_payload.get('raw_msg')}", flush=True)
+
     try:
         event_queue.put_nowait(record)
     except asyncio.QueueFull:

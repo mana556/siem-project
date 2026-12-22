@@ -1,0 +1,13 @@
+# rules/06_ftp_bruteforce.yml
+id: RULE-006
+title: FTP Brute Force Attempt
+severity: medium
+mitre_tactic: TA0006
+mitre_name: Credential Access
+source_tool: hydra
+condition:
+  event_type: auth_failure
+  service: ftp
+  threshold: 10
+  window_seconds: 60
+description: Detects repeated failed FTP logins within a short window.

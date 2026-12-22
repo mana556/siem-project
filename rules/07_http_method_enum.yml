@@ -1,0 +1,13 @@
+# rules/07_http_method_enum.yml
+id: RULE-007
+title: HTTP Method Enumeration
+severity: low
+mitre_tactic: TA0007
+mitre_name: Discovery
+source_tool: nikto
+condition:
+  event_type: http_request
+  method: ["OPTIONS", "TRACE", "PUT", "DELETE"]
+  threshold: 5
+  window_seconds: 60
+description: Flags unusual HTTP verb probing associated with automated discovery.

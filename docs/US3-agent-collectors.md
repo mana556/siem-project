@@ -104,7 +104,13 @@ It answers **202** when the event is queued, **503** when its queue is full, **4
   }
 }
 ```
-The US1 fields (`agent_id`, `seq`, `ts_utc`, `source`, `raw_msg`) are placed inside `payload` so the receiver can validate them with `shared/schema.py` before storing them. The agent sends the **raw line** and does not parse it. The `source` value must be one of `auth.log`, `syslog`, `web`, `windows`, or `app`.
+The US1 fields (`agent_id`, `seq`, `ts_utc`, `source`, `raw_msg`) are required
+inside `payload`. The receiver adds optional first-class enrichment fields:
+`src_ip`, `geo_country`, `geo_city`, `geo_lat`, and `geo_lon`. Older events
+without these optional fields remain valid. `src_ip` is a valid IP address or
+null; country/city are strings or null; latitude and longitude are finite
+numbers in their respective geographic ranges. The agent sends the **raw line**
+and does not parse it.
 
 ---
 
@@ -115,6 +121,8 @@ The US1 fields (`agent_id`, `seq`, `ts_utc`, `source`, `raw_msg`) are placed ins
 | **200 / 202** | Line delivered: delete it from the spool, reset the waiting time |
 | **503**, other 5xx, 408, 429 | Host busy: keep the line, wait, retry |
 | Connection refused, unreachable, timeout | Host down: keep the line, wait, retry |
+| **401 / 403** | Authentication failed: keep the line, report the token issue, wait the maximum delay |
+| TLS certificate verification failure | Keep the line, report the certificate issue, wait the maximum delay; verification is never bypassed |
 | **Other 4xx** (for example 422) | Our format is wrong (a bug): keep the line, print an error, wait the maximum delay |
 
 Waiting time: starts at `backoff_min` (1 s), **doubles** after each failure (1, 2, 4, 8, 16, 30...), capped at `backoff_max` (30 s), plus a random extra of up to 25 % (jitter) so several agents do not hit the Host together.
@@ -136,19 +144,21 @@ Waiting time: starts at `backoff_min` (1 s), **doubles** after each failure (1, 
   "batch_size": 50,
   "backoff_min": 1,
   "backoff_max": 30,
-  "request_timeout": 5
+  "request_timeout": 5,
+  "tls_ca_file": null
 }
 ```
 
 | Field | Meaning |
 |---|---|
 | `agent_id` | Name of this agent (appears in every event) |
-| `host_url` | Address of the receiver (the Host's Tailscale IP in the real setup) |
+| `host_url` | Receiver URL; use HTTPS for remote hosts and HTTP only for localhost |
 | `sources` | List of log files. `name` becomes the `source` field. Optional `"from_start": true` ingests existing content on first run |
 | `state_db` | Local SQLite file (spool and positions). Keep it: deleting it restarts `seq` at 1 |
 | `batch_size` | Lines taken from the spool per round |
 | `backoff_min`, `backoff_max` | Retry waiting times in seconds |
 | `request_timeout` | Seconds to wait for the Host's answer |
+| `tls_ca_file` | Optional CA PEM file for a private HTTPS certificate authority; default public roots remain trusted |
 
 Relative paths are resolved from the `agent/` folder.
 
@@ -164,23 +174,17 @@ Copy-Item agent\config.example.json agent\config.json
 New-Item -ItemType Directory agent\test_logs -Force
 New-Item agent\test_logs\auth.log -ItemType File -Force
 pip install -r receiver/requirements.txt
-```
-For this Windows simulated-log test, set `sources` in `agent\config.json` to:
-```json
-"sources": [
-  {"name": "auth.log", "path": "test_logs/auth.log"}
-]
-```
 
-```powershell
 # Terminal 1 - the Host
-uvicorn receiver.app:app --host 127.0.0.1 --port 8000
+$env:SIEM_INGEST_TOKEN = "<same-local-secret-in-both-terminals>"
+python -m uvicorn receiver.app:app --host 127.0.0.1 --port 8000
 
 # Terminal 2 - the agent
+$env:SIEM_INGEST_TOKEN = "<same-local-secret-in-both-terminals>"
 python agent\agent.py
 
 # Terminal 3 - create log lines and check
-python agent\make_lines.py 20
+python simulator\make_lines.py 20
 Invoke-RestMethod http://127.0.0.1:8000/health
 python agent\check_gaps.py
 ```
@@ -190,7 +194,8 @@ python agent\check_gaps.py
 ```bash
 sudo usermod -aG adm $USER        # permission to read /var/log (log out and in again)
 cp agent/config.example.json agent/config.json
-# edit agent/config.json: agent_id and host_url (Host Tailscale IP); keep the source names as shown
+# edit agent/config.json: agent_id, host_url (HTTPS Tailscale Serve URL), sources (real log paths)
+export SIEM_INGEST_TOKEN='<same-local-secret-as-receiver>'
 python3 agent/agent.py
 ```
 Generate real events: `ssh fakeuser@localhost` (wrong password), `curl http://localhost/does-not-exist`, `logger "hello"`.
@@ -204,6 +209,7 @@ Generate real events: `ssh fakeuser@localhost` (wrong password), `curl http://lo
 | `test_spool.py` | Numbering, batch, ack, offsets | `pending: 5`, `[1, 2, 3]`, `2`, last seq `6` (no reuse), offset `(1, 60)` |
 | `test_collectors.py` | Complete lines only, restart without re-reading | `3`, `3`, `4`, then `4` after restart |
 | `test_sender.py` | Retry/backoff against a fake Host that fails 3 times | Growing waits, then `received seqs: [1, 2, 3, 4, 5]`, `pending: 0` |
+| `python -m unittest discover -s tests` | Agent pipeline, auth, TLS validation, and shared event schema | All tests pass |
 | Full test with the real receiver | 20 lines reach the database | `count=20`, `first=1 last=20 unique=20 duplicates=0 MISSING=0` |
 
 Result observed for the full test with the real receiver (normal flow):
@@ -221,7 +227,7 @@ ok               0 @{count=20; min_id=1; max_id=20}
 | # | Action | Expected |
 |---|---|---|
 | 1 | Stop the receiver (`Ctrl+C`) | Receiver down |
-| 2 | `python agent\make_lines.py 30 "while host down"` | 30 new lines in the log |
+| 2 | `python simulator\make_lines.py 30 "while host down"` | 30 new lines in the log |
 | 3 | Watch the agent | `Host problem (retry): retry in ...s, 30 lines waiting`, with growing waits |
 | 4 | Restart the receiver (without deleting its database) | Receiver back |
 | 5 | Wait up to 30 s | `lines waiting in spool: 0` |
@@ -265,7 +271,7 @@ FROM events GROUP BY agent;
 ## 12. Remaining work
 
 - [ ] Test on Kali with real `/var/log/auth.log`, `/var/log/syslog`, `/var/log/apache2/access.log`
-- [ ] Send to the Host over the Tailscale network (`host_url` = Host Tailscale IP)
+- [ ] Send to the Host over HTTPS via Tailscale Serve (`host_url` = Serve HTTPS URL)
 - [ ] Set a real `agent_id` and reset the local state before the final run (delete `agent_state.db` and the receiver database)
 - [ ] Discuss the suggested receiver improvements with the team (section 11)
 - [ ] Merge the Pull Request after review

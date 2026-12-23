@@ -3,7 +3,7 @@
 ## Architecture & Component Pipeline
 
 ```
-[ Agents (Kali/Windows) ] ──(Tailscale / HTTP POST)──> [ Receiver FastAPI (/ingest) ]
+[ Agents (Kali/Windows) ] ──(verified HTTPS / localhost HTTP)──> [ Receiver FastAPI (/ingest) ]
                                                                  │
                                                    [ In-Memory Async Queue ]
                                                                  │
@@ -25,7 +25,9 @@
 - Done:
   - Shared event contract and validation rules exist in [shared/schema.py](shared/schema.py).
   - Agent events include `agent_id`, `seq`, `ts_utc`, `source`, and `raw_msg`.
-  - Agent and receiver components support HTTP communication over Tailscale / LAN / localhost.
+  - Optional `src_ip`, `geo_country`, `geo_city`, `geo_lat`, and `geo_lon` fields cover receiver enrichment.
+  - `POST /ingest` requires `SIEM_INGEST_TOKEN`; remote agent URLs must use certificate-verified HTTPS. HTTP is allowed only on loopback.
+  - Tailscale Serve can provide HTTPS in front of a loopback-only receiver.
 
 ### US2 - Async queue receiver + real-time DB
 
@@ -36,7 +38,7 @@
   - 10,000-event in-memory queue.
   - Background writer with 100-event batches and a 50 ms flush interval.
   - SQLite WAL storage and `/health` queue/database statistics.
-  - Burst test delivered 300/300 HTTP requests successfully (`python receiver/test_burst.py`).
+  - Burst test delivers 300 events with the shared token (`SIEM_INGEST_TOKEN`); remote test URLs must use HTTPS.
 
 ### US3 - Agent collectors with retry/backoff
 

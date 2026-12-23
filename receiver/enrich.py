@@ -1,5 +1,6 @@
 """Enrichment: GeoIP lookup and alert deduplication."""
 import ipaddress
+import os
 import re
 import threading
 import time
@@ -11,7 +12,8 @@ try:
 except ImportError:
     HAS_GEOIP = False
 
-GEOIP_DB_PATH = Path(__file__).resolve().parent.parent / "data" / "GeoLite2-City.mmdb"
+DEFAULT_GEOIP_DB_PATH = Path(__file__).resolve().parent.parent / "data" / "GeoLite2-City.mmdb"
+GEOIP_DB_PATH = Path(os.environ.get("SIEM_GEOIP_DB_PATH", str(DEFAULT_GEOIP_DB_PATH)))
 IPV4_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
 TAILSCALE_NET = ipaddress.ip_network("100.64.0.0/10")
 

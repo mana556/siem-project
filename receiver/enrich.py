@@ -1,9 +1,7 @@
-"""Enrichment: GeoIP lookup and alert deduplication."""
+"""Event enrichment: IP extraction and GeoIP lookups."""
 import ipaddress
 import os
 import re
-import threading
-import time
 from pathlib import Path
 
 try:
@@ -56,7 +54,7 @@ def lookup_ip(ip):
     try:
         r = reader.city(ip)
         return {
-            "geo_country": r.country.iso_code or "unknown",
+            "geo_country": r.country.name or r.country.iso_code or "unknown",
             "geo_city": r.city.name,
             "geo_lat": r.location.latitude,
             "geo_lon": r.location.longitude,
@@ -71,22 +69,3 @@ def enrich_event(event):
     event["src_ip"] = ip
     event.update(lookup_ip(ip))
     return event
-
-
-class AlertDeduplicator:
-    """Suppress repeated alerts with the same rule and source IP inside a time window."""
-
-    def __init__(self, window_seconds=60):
-        self.window = window_seconds
-        self._seen = {}
-        self._lock = threading.Lock()
-
-    def is_duplicate(self, alert, now=None):
-        now = time.time() if now is None else now
-        key = (alert.get("rule_id"), alert.get("src_ip"))
-        with self._lock:
-            self._seen = {k: t for k, t in self._seen.items() if now - t < self.window}
-            if key in self._seen:
-                return True
-            self._seen[key] = now
-            return False

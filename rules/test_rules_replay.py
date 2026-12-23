@@ -1,9 +1,13 @@
 import glob
+import os
+import time
+import uuid
 from collections import defaultdict
 import httpx
 import yaml
 
-INGEST_URL = "http://127.0.0.1:8000/ingest"
+INGEST_URL = os.getenv("SIEM_INGEST_URL", "http://127.0.0.1:8000/ingest")
+ALERTS_URL = f"{INGEST_URL.rsplit('/', 1)[0]}/alerts"
 
 
 def load_rules(path="rules/*.yml"):
@@ -18,22 +22,22 @@ def load_rules(path="rules/*.yml"):
     return rules
 
 
-def build_lab_events():
+def build_lab_events(ssh_ip, nikto_ip, scanner_ip):
     events = []
 
     # Hydra SSH brute-force (10+ auth_failure on ssh -> RULE-001)
     for i in range(12):
         events.append({
-            "source_ip": "192.168.1.50",
+            "source_ip": ssh_ip,
             "event_type": "auth_failure",
             "service": "ssh",
-            "message": f"Failed password for root from 192.168.1.50 port {40000 + i} ssh2",
+            "message": f"Failed password for root from {ssh_ip} port {40000 + i} ssh2",
         })
 
     # Hydra HTTP login brute-force (15+ POST 401/403 -> RULE-002)
     for _ in range(16):
         events.append({
-            "source_ip": "192.168.1.50",
+            "source_ip": ssh_ip,
             "event_type": "http_request",
             "method": "POST",
             "status_code": 401,
@@ -44,7 +48,7 @@ def build_lab_events():
     # Nikto User-Agent + sensitive path probe -> RULE-003 & RULE-005
     for path in ["/.env", "/.git/HEAD", "/admin", "/phpmyadmin"]:
         events.append({
-            "source_ip": "192.168.1.60",
+            "source_ip": nikto_ip,
             "event_type": "http_request",
             "method": "GET",
             "status_code": 403,
@@ -55,7 +59,7 @@ def build_lab_events():
     # Nikto 404 burst (25+ 404s -> RULE-004)
     for i in range(26):
         events.append({
-            "source_ip": "192.168.1.60",
+            "source_ip": nikto_ip,
             "event_type": "http_request",
             "method": "GET",
             "status_code": 404,
@@ -66,17 +70,17 @@ def build_lab_events():
     # Hydra FTP brute-force (10+ auth_failure on ftp -> RULE-006)
     for i in range(12):
         events.append({
-            "source_ip": "192.168.1.50",
+            "source_ip": ssh_ip,
             "event_type": "auth_failure",
             "service": "ftp",
-            "message": f"FTP login failed for anonymous from 192.168.1.50:{50000 + i}",
+            "message": f"FTP login failed for anonymous from {ssh_ip}:{50000 + i}",
         })
 
     # HTTP method enumeration (5+ OPTIONS/TRACE/PUT/DELETE -> RULE-007)
     methods = ["OPTIONS", "TRACE", "PUT", "DELETE", "OPTIONS", "TRACE"]
     for method in methods:
         events.append({
-            "source_ip": "192.168.1.60",
+            "source_ip": nikto_ip,
             "event_type": "http_request",
             "method": method,
             "status_code": 405,
@@ -87,10 +91,10 @@ def build_lab_events():
     # Multi-port service discovery (15+ distinct ports -> RULE-008)
     for port in range(1, 21):
         events.append({
-            "source_ip": "192.168.1.70",
+            "source_ip": scanner_ip,
             "event_type": "connection_attempt",
             "dst_port": port,
-            "message": f"Connection attempt from 192.168.1.70 to port {port}",
+            "message": f"Connection attempt from {scanner_ip} to port {port}",
         })
 
     return events
@@ -154,21 +158,60 @@ def main():
     rules = load_rules()
     print(f"Loaded {len(rules)} rules from rules/")
 
-    events = build_lab_events()
+    network = uuid.uuid4().int
+    network_prefix = f"10.{(network >> 16) & 255}.{(network >> 8) & 255}"
+    ssh_ip = f"{network_prefix}.50"
+    nikto_ip = f"{network_prefix}.60"
+    scanner_ip = f"{network_prefix}.70"
+    events = build_lab_events(ssh_ip, nikto_ip, scanner_ip)
+    agent_id = f"rule-replay-{network & 0xFFFFFFFF:x}"
     sent = 0
     with httpx.Client(timeout=5.0) as client:
-        for ev in events:
-            r = client.post(INGEST_URL, json=ev)
+        previous = client.get(
+            ALERTS_URL, params={"limit": 1}
+        ).json()["alerts"]
+        after_id = previous[0]["id"] if previous else 0
+
+        for seq, ev in enumerate(events, start=1):
+            payload = dict(ev)
+            payload.update(
+                agent_id=agent_id,
+                seq=seq,
+                ts_utc=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                source="app",
+                raw_msg=ev.get("message") or f"Synthetic rule replay event {seq}",
+                src_ip=ev["source_ip"],
+            )
+            r = client.post(
+                INGEST_URL,
+                json={
+                    "host": agent_id,
+                    "source": "app",
+                    "severity": "info",
+                    "payload": payload,
+                },
+            )
             if r.status_code in (200, 202):
                 sent += 1
+        live_alerts = client.get(
+            ALERTS_URL,
+            params={"after_id": after_id, "limit": 500},
+        ).json()["alerts"]
     print(f"Replayed {sent}/{len(events)} events to {INGEST_URL}\n")
 
-    alerts = evaluate_rules(rules, events)
-    print(f"Triggered Alerts ({len(alerts)}):")
-    for a in alerts:
+    expected_alerts = evaluate_rules(rules, events)
+    print(f"Triggered Live Alerts ({len(live_alerts)}):")
+    for a in live_alerts:
         print(
-            f"  [{a['severity'].upper()}] {a['rule_id']} ({a['mitre_tactic']}) "
-            f"- {a['title']} ({a['detail']})"
+            f"  [{a['severity'].upper()}] {a['rule_id']} "
+            f"({a['mitre_tactic']}) - {a['title']} ({a['detail']})"
+        )
+    expected_ids = {alert["rule_id"] for alert in expected_alerts}
+    live_ids = {alert["rule_id"] for alert in live_alerts}
+    missing = expected_ids - live_ids
+    if sent != len(events) or missing:
+        raise SystemExit(
+            f"Replay failed: sent={sent}/{len(events)}, missing live rules={sorted(missing)}"
         )
 
 

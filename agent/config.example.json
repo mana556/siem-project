@@ -6,6 +6,7 @@
     {"name": "syslog", "path": "/var/log/syslog"},
     {"name": "web", "path": "/var/log/apache2/access.log"}
   ],
+  "windows_event_channels": ["Security", "System", "Application"],
   "state_db": "agent_state.db",
   "batch_size": 50,
   "backoff_min": 1,

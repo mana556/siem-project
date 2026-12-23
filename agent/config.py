@@ -6,8 +6,11 @@ BASE = os.path.dirname(os.path.abspath(__file__))
 
 DEFAULTS = {
     "agent_id": socket.gethostname(),
-    "host_url": "http://100.103.153.10:8000/ingest",
+    "host_url": "http://100.69.104.30:8000/ingest",
     "sources": [{"name": "auth.log", "path": "test_logs/auth.log"}],
+    "windows_event_channels": (
+        ["Security", "System", "Application"] if os.name == "nt" else []
+    ),
     "state_db": "agent_state.db",
     "batch_size": 50,
     "backoff_min": 1,

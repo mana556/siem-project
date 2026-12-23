@@ -49,8 +49,6 @@ async def main() -> None:
         ok_count = sum(1 for s in statuses if s in (200, 202))
         print(f"Sent: {TOTAL_EVENTS} | 200/202 responses: {ok_count}")
 
-        # Give the background writer a moment to flush the queue
-        await asyncio.sleep(1.0)
         after = (await client.get(HEALTH_URL)).json()["db"]
         print(f"DB before: {before}")
         print(f"DB after:  {after}")

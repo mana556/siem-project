@@ -2,7 +2,8 @@ import importlib
 import os
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 import receiver.enrich as enrich
 
@@ -16,3 +17,18 @@ class GeoIPPathTests(unittest.TestCase):
 
         importlib.reload(enrich)
         self.assertEqual(resolved_path, Path(configured_path))
+
+
+class GeoIPLookupTests(unittest.TestCase):
+    def test_public_ip_returns_country_name(self):
+        reader = Mock()
+        reader.city.return_value = SimpleNamespace(
+            country=SimpleNamespace(name="United States", iso_code="US"),
+            city=SimpleNamespace(name="Mountain View"),
+            location=SimpleNamespace(latitude=37.4056, longitude=-122.0775),
+        )
+
+        with patch.object(enrich, "_get_reader", return_value=reader):
+            result = enrich.lookup_ip("8.8.8.8")
+
+        self.assertEqual(result["geo_country"], "United States")

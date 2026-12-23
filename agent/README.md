@@ -4,6 +4,13 @@ The agent reads log files, numbers each line, keeps it in a local queue on disk,
 
 Python 3, standard library only (no `pip install` for the agent).
 
+The agent authenticates each `POST /ingest` with a Bearer token read from the
+`SIEM_INGEST_TOKEN` environment variable. Set it to the same value used by the
+receiver before starting the agent. Remote `host_url` values must use HTTPS;
+the sender verifies certificates and hostnames by default. Plain HTTP is
+accepted only for localhost/loopback. Set `tls_ca_file` in `config.json` only
+when using a private CA that is not already trusted by the agent machine.
+
 ## Folder map
 
 ```
@@ -36,25 +43,19 @@ mkdir agent\test_logs
 type nul > agent\test_logs\auth.log
 pip install -r receiver\requirements.txt
 ```
-For the Windows simulated-log demo, set `sources` in `agent\config.json` to:
-```json
-"sources": [
-  {"name": "auth.log", "path": "test_logs/auth.log"}
-]
-```
-Open port 8000 for the Kali VM (PowerShell **as Administrator**, once):
-```powershell
-New-NetFirewallRule -DisplayName "SIEM receiver 8000" -Direction Inbound -Protocol TCP -LocalPort 8000 -Action Allow
-```
+Tailscale Serve does not require opening the receiver's loopback port in the
+Windows firewall. For direct LAN HTTPS only, allow the TLS port from the
+specific trusted LAN addresses; do not open an unencrypted remote HTTP port.
 
 ## Demo A: everything on the PC (simulated log)
 
-Three terminals, all at the repo root.
+Three terminals, all at the repo root. Use the same long random token in the
+receiver and agent terminals.
 
-| Terminal | Command |
+| Terminal | Commands |
 |---|---|
-| 1 - Host | `.\scripts\run_receiver.bat` |
-| 2 - Agent | `.\scripts\run_agent.bat` |
+| 1 - Host | `$env:SIEM_INGEST_TOKEN = '<same-local-secret>'`<br>`python -m uvicorn receiver.app:app --host 127.0.0.1 --port 8000` |
+| 2 - Agent | `$env:SIEM_INGEST_TOKEN = '<same-local-secret>'`<br>`python agent\agent.py` |
 | 3 - Test | `python simulator\make_lines.py 20` |
 
 Then in terminal 3:
@@ -77,9 +78,12 @@ Expected: `count=20` and `first=1 last=20 ... MISSING=0`.
 
 **PC side**
 ```powershell
-.\scripts\run_receiver.bat        # listens on 0.0.0.0:8000
+$env:SIEM_INGEST_TOKEN = "<same-long-random-secret-on-agent-and-receiver>"
+python -m uvicorn receiver.app:app --host 127.0.0.1 --port 8000
 ```
-The Kali VM (NAT mode) reaches the PC at `10.0.2.2`. If your setup differs, find the PC address with `ip route | grep default` on Kali.
+In a second PC terminal, run `tailscale serve 8000` and copy the HTTPS URL it
+prints. Configure the Kali agent to use that hostname; do not use the PC's
+plain HTTP NAT address for ingestion.
 
 **Kali side (once)**
 ```bash
@@ -97,7 +101,7 @@ nano config.json
 ```json
 {
   "agent_id": "kali-yourname",
-  "host_url": "http://10.0.2.2:8000/ingest",
+  "host_url": "https://<printed-tailscale-hostname>/ingest",
   "sources": [
     {"name": "auth.log",      "path": "/var/log/auth.log"},
     {"name": "syslog",        "path": "/var/log/syslog"},
@@ -107,14 +111,18 @@ nano config.json
   "batch_size": 50,
   "backoff_min": 1,
   "backoff_max": 30,
-  "request_timeout": 5
+  "request_timeout": 5,
+  "tls_ca_file": null
 }
 ```
-(Set `host_url` to the PC's reachable address. Remove the `web` line if Apache is not installed. Keep each `name` exactly as shown; the receiver only accepts `auth.log`, `syslog`, `web`, `windows`, or `app`.)
+(Remove the `web` line if Apache is not installed.)
+Keep `tls_ca_file` as `null` for the publicly trusted Tailscale Serve
+certificate. Set it to a PEM CA path only for a private certificate authority.
 
 **Kali side (each demo)**
 ```bash
-curl http://10.0.2.2:8000/health        # the Host answers?
+export SIEM_INGEST_TOKEN='<same-long-random-secret-on-agent-and-receiver>'
+curl https://<printed-tailscale-hostname>/health
 cd ~/agent && python3 agent.py          # terminal 1: leave running
 ```
 In a second Kali terminal, create real events:
@@ -147,8 +155,8 @@ On Kali: stop the agent and delete `~/agent/agent_state.db*`. Deleting it restar
 | `cannot import name 'Spool'` or `SyntaxError` at the end of a file | The file was pasted incompletely or not saved | Replace the whole file, `Ctrl+S`, run `python -m py_compile <file>` |
 | `ssh: connect to host localhost port 22: Connection refused` | SSH server not running on Kali | `sudo systemctl start ssh` |
 | `/var/log/auth.log: No such file` | Kali logs only to the journal | `sudo apt install -y rsyslog` |
-| Agent says `sending to http://<PC_IP>:8000/ingest` | Placeholder left in `host_url` | Edit `config.json` |
-| `curl http://10.0.2.2:8000/health` hangs | Receiver not started with `--host 0.0.0.0`, or firewall closed | Use `run_receiver.bat`, add the firewall rule |
+| Agent says `sending to http://<PC_IP>:8000/ingest` | Remote HTTP is not allowed | Use the HTTPS URL printed by `tailscale serve` |
+| Agent gets a TLS verification error | Hostname or certificate is not trusted | Use the exact Tailscale HTTPS hostname, or configure a trusted private CA |
 | `Permission denied` on `/var/log/...` | User not in group `adm` | `sudo usermod -aG adm $USER`, log out and in |
 | `git clone` asks for a password and fails | The repository is private | Use a personal access token, or copy the files as above |
 | Nothing appears in the database | Agent not started yet, or it started after the lines were written (it starts at the end of each file on its first run) | Start the agent first, then create the events |

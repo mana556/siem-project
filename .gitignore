@@ -6,6 +6,7 @@ agent/agent_state.db*
 agent/test_logs/
 
 receiver/*.db*
+receiver/certs/
 *.db
 *.db-shm
 *.db-wal

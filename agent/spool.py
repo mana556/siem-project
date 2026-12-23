@@ -21,6 +21,10 @@ class Spool:
                 inode INTEGER NOT NULL,   -- detects log rotation (new file, same name)
                 pos   INTEGER NOT NULL    -- how far we have read
             );
+            CREATE TABLE IF NOT EXISTS checkpoints (
+                name  TEXT PRIMARY KEY,
+                value INTEGER NOT NULL
+            );
         """)
         self.db.commit()
 
@@ -36,6 +40,34 @@ class Spool:
                 "ON CONFLICT(path) DO UPDATE SET inode=excluded.inode, pos=excluded.pos",
                 (path, inode, pos))
             return cur.lastrowid                           # this is the seq
+
+    def add_with_checkpoint(self, source, raw_msg, name, value, ts_utc=None):
+        """Store an event and its source checkpoint in one transaction."""
+        ts = ts_utc or datetime.now(timezone.utc).strftime(
+            "%Y-%m-%dT%H:%M:%S.%fZ"
+        )
+        with self.lock, self.db:
+            cur = self.db.execute(
+                "INSERT INTO queue(ts_utc, source, raw_msg) VALUES (?,?,?)",
+                (ts, source, raw_msg))
+            self.db.execute(
+                "INSERT INTO checkpoints(name, value) VALUES (?,?) "
+                "ON CONFLICT(name) DO UPDATE SET value=excluded.value",
+                (name, value))
+            return cur.lastrowid
+
+    def get_checkpoint(self, name):
+        with self.lock:
+            row = self.db.execute(
+                "SELECT value FROM checkpoints WHERE name=?", (name,)).fetchone()
+        return None if row is None else row[0]
+
+    def set_checkpoint(self, name, value):
+        with self.lock, self.db:
+            self.db.execute(
+                "INSERT INTO checkpoints(name, value) VALUES (?,?) "
+                "ON CONFLICT(name) DO UPDATE SET value=excluded.value",
+                (name, value))
 
     def next_batch(self, n):
         """The n oldest unsent lines, oldest first."""

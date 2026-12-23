@@ -6,7 +6,7 @@
 | **Task** | US3 - Agent collectors with retry/backoff |
 | **Branch** | `feature/us3-agent-collectors` |
 | **Language** | Python 3 (standard library only, no external package) |
-| **Status** | Implemented and tested on a simulated log; Pull Request opened; real Kali log test still to do |
+| **Status** | File collection verified with Kali logs; Windows Security Event 4625 verified end-to-end to the receiver |
 
 ---
 
@@ -23,9 +23,10 @@ In one sentence: *the agent reads log lines from a machine and sends them to the
 ## 2. Solution overview
 
 ```
- log file ──► COLLECTOR ──► SPOOL (SQLite) ──► SENDER ──POST /ingest──► Host (receiver)
-            collectors.py    spool.py          sender.py                 Amine's US2
-                          all started by agent.py
+ log file ────────────────► file collector ─────┐
+ Windows Event Log channel ► event collector ───┴► SPOOL (SQLite) ► SENDER ► Host
+                             collectors.py       spool.py           sender.py
+                                       all started by agent.py
 ```
 
 The agent never sends a line straight from the log file. Every line first goes into a **local queue on disk (the spool)**, with a sequence number. The sender takes lines from the spool, and a line is deleted only after the Host confirms it.
@@ -39,7 +40,8 @@ The agent never sends a line straight from the log file. Every line first goes i
 | File | Role |
 |---|---|
 | `agent/collectors.py` | **Reader.** Follows one log file, reads only complete lines, saves its position, handles log rotation |
-| `agent/spool.py` | **Notebook.** SQLite queue with the sequence number (`seq`) and the read position of each file |
+| `agent/windows_event_collector.py` | Reads selected Windows Event Log channels using built-in PowerShell `Get-WinEvent`; stores record-ID checkpoints |
+| `agent/spool.py` | **Notebook.** SQLite queue with sequence numbers and file/event-log checkpoints |
 | `agent/sender.py` | **Mailman.** Sends spooled lines to the Host, retries with exponential backoff, deletes a line after the Host confirms it |
 | `agent/agent.py` | **Starter.** Loads the configuration and starts the collectors and the sender |
 | `agent/config.py` | Loads `agent/config.json` (with defaults) |
@@ -58,6 +60,7 @@ The agent never sends a line straight from the log file. Every line first goes i
 | The line and the new read position are saved in **one transaction** | `Spool.add()` | A crash cannot lose a line (offset saved, line not) or read it twice (line saved, offset not) |
 | A line is deleted **only after a 200/202** from the Host | `Spool.ack()` called by `Sender` | Unconfirmed lines stay in the spool and are resent |
 | Resent lines keep the **same `seq`** | spool | The Host can recognize them |
+| Windows event and record-ID checkpoint are committed together | `Spool.add_with_checkpoint()` | Restarting does not skip an event that was already checkpointed |
 | Lines are sent **oldest first**, and the sender stops at the first failure | `Sender.run()` | Order is preserved |
 | SQLite in WAL mode with `synchronous=FULL` | `Spool.__init__` | Data is really written to disk, crash safe |
 
@@ -71,6 +74,8 @@ The agent never sends a line straight from the log file. Every line first goes i
 | Log rotated (new inode) or truncated | Finishes the old file, then starts the new one from the beginning |
 | First run ever | Starts at the end of the file (only new events), unless `from_start` is true |
 | File does not exist yet | Waits for it to appear |
+| First Windows Event Log run | Saves the newest record ID; subsequent polls collect newer records, avoiding a large historical backfill |
+| Windows channel is inaccessible | Reports the error and retries with backoff; other collectors continue |
 
 ---
 
@@ -86,7 +91,7 @@ The agent never sends a line straight from the log file. Every line first goes i
   "payload": { "...": "..." }
 }
 ```
-It answers **202** when the event is queued, **503** when its queue is full, **422** when the format is wrong. Any other top-level field is ignored.
+It answers **202** after the event batch commits to SQLite, **503** when the queue is full or the database write fails, and **422** when the format is wrong. Any other top-level field is ignored.
 
 ### What the agent sends
 
@@ -132,6 +137,7 @@ Waiting time: starts at `backoff_min` (1 s), **doubles** after each failure (1, 
     {"name": "syslog", "path": "/var/log/syslog"},
     {"name": "web", "path": "/var/log/apache2/access.log"}
   ],
+  "windows_event_channels": ["Security", "System", "Application"],
   "state_db": "agent_state.db",
   "batch_size": 50,
   "backoff_min": 1,
@@ -145,6 +151,7 @@ Waiting time: starts at `backoff_min` (1 s), **doubles** after each failure (1, 
 | `agent_id` | Name of this agent (appears in every event) |
 | `host_url` | Address of the receiver (the Host's Tailscale IP in the real setup) |
 | `sources` | List of log files. `name` becomes the `source` field. Optional `"from_start": true` ingests existing content on first run |
+| `windows_event_channels` | On Windows, automatically collect these selected channels. Supported: `Security`, `System`, `Application`. First run starts at each channel's latest record; Kali/Linux ignores this field |
 | `state_db` | Local SQLite file (spool and positions). Keep it: deleting it restarts `seq` at 1 |
 | `batch_size` | Lines taken from the spool per round |
 | `backoff_min`, `backoff_max` | Retry waiting times in seconds |
@@ -203,6 +210,7 @@ Generate real events: `ssh fakeuser@localhost` (wrong password), `curl http://lo
 |---|---|---|
 | `test_spool.py` | Numbering, batch, ack, offsets | `pending: 5`, `[1, 2, 3]`, `2`, last seq `6` (no reuse), offset `(1, 60)` |
 | `test_collectors.py` | Complete lines only, restart without re-reading | `3`, `3`, `4`, then `4` after restart |
+| `test_windows_event_collector.py` | Initial checkpoint and durable event/checkpoint updates | Three focused tests pass |
 | `test_sender.py` | Retry/backoff against a fake Host that fails 3 times | Growing waits, then `received seqs: [1, 2, 3, 4, 5]`, `pending: 0` |
 | Full test with the real receiver | 20 lines reach the database | `count=20`, `first=1 last=20 unique=20 duplicates=0 MISSING=0` |
 
@@ -252,20 +260,23 @@ FROM events GROUP BY agent;
 
 | Limit | Impact | Suggested improvement |
 |---|---|---|
-| The receiver answers **202 when the event is in its in-memory queue**, not yet in the database | If the Host **crashes** at that exact moment, a line can be lost. A normal stop is safe. | Receiver endpoint `GET /last_seq?agent_id=...`: the agent deletes lines only after they are committed |
 | No duplicate protection on the receiver | A retry after a lost answer can store a line twice (this is a duplicate, not a gap) | `UNIQUE(agent_id, seq)` and `INSERT OR IGNORE` |
 | `seq` and `agent_id` are inside the JSON payload, not columns | Gap check needs `json_extract` | Add real `agent_id` and `seq` columns |
 | One HTTP request per line | Fine for a lab, slow at high volume | Keep-alive connection or a batch endpoint |
 | On the very first run the collector starts at the end of the file | Lines written while the agent was stopped **before it read its first line** are skipped | Save the starting offset on first open |
 | A rejected line (4xx) blocks the queue behind it | Visible as repeated error messages | A dead-letter table for rejected lines |
-| Tested only with a simulated log on Windows | Real Linux logs not yet verified | Test on Kali (see section 12) |
+| Windows Event Log collection is limited to Security, System, and Application | Other channels are not automatically discovered; Security usually needs elevated permissions | Add explicit channel selection and permission setup for deployment |
+| File sources remain config-driven | New log files are not automatically discovered | Add narrowly scoped directory discovery if needed |
+| Windows Security was verified end-to-end with Event 4625; System and Application delivery were not separately verified | Security collection requires an elevated agent; other channels still need a sample-event check | Verify sample events from the other configured channels if they are in scope |
 
 ---
 
 ## 12. Remaining work
 
-- [ ] Test on Kali with real `/var/log/auth.log`, `/var/log/syslog`, `/var/log/apache2/access.log`
-- [ ] Send to the Host over the Tailscale network (`host_url` = Host Tailscale IP)
+- [x] Test real Kali `/var/log/auth.log` and `/var/log/syslog` delivery to the Host over Tailscale
+- [ ] Verify Apache `/var/log/apache2/access.log` delivery if Apache is installed
+- [x] Run the elevated Windows agent end-to-end and verify a Security Event 4625 reaches the receiver with channel, event ID, record ID, provider, timestamp, and message
+- [ ] Verify sample events from `System` and `Application` reach the receiver if those channels are required
 - [ ] Set a real `agent_id` and reset the local state before the final run (delete `agent_state.db` and the receiver database)
 - [ ] Discuss the suggested receiver improvements with the team (section 11)
 - [ ] Merge the Pull Request after review

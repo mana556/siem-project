@@ -50,6 +50,43 @@ in `agent/config.json` when the CA is not already trusted by the operating
 system. Never disable certificate verification or commit private keys,
 certificates, or tokens.
 
+## Live Windows agent check
+
+For a remote Windows agent over Tailscale, keep Uvicorn bound to `127.0.0.1`
+and run `tailscale serve 8000` in a separate terminal. Keep the Serve terminal
+open while testing; its HTTPS URL proxies to the local receiver. Set the remote
+agent's `host_url` to that URL with `/ingest` appended, for example
+`https://skinwalker.tailnet-name.ts.net/ingest`. The remote Windows machine
+must be signed in to the same authorized tailnet.
+
+Set `SIEM_INGEST_TOKEN` in the receiver and agent process environments using a
+private method. Do not put the token in `agent/config.json`, source control, or
+chat. On the remote Windows machine, run PowerShell as Administrator so the
+agent can read the Security channel, then start `python agent\agent.py`.
+Windows agents collect Security, System, and Application channels by default.
+Set `sources` to an empty list in the agent configuration if the test should
+collect Windows events only.
+
+After the agent starts, create harmless test events for Application and System
+from an elevated PowerShell. Use distinct source names:
+
+```powershell
+eventcreate /L APPLICATION /T INFORMATION /ID 121 /SO SIEMRemoteAppCheck /D "SIEM remote Application check"
+eventcreate /L SYSTEM /T INFORMATION /ID 122 /SO SIEMRemoteSystemCheck /D "SIEM remote System check"
+```
+
+Confirm the receiver logs `202 Accepted` and an `[INGEST]` entry for the remote
+agent. The event message should identify `channel=Application` or
+`channel=System`. For Security, observe a routine event while the elevated
+agent is running; do not generate failed logons as a test. The agent's
+`lines waiting in spool: 0` confirms there is no queued backlog, but check
+receiver entries to confirm which channels produced events.
+
+From the remote machine, `GET https://<tailnet-host>/health` checks Tailscale
+reachability; it does not check ingest authentication. A successful authenticated
+event should receive `202 Accepted`. `401` indicates a token mismatch, while
+`503` can mean receiver ingestion authentication is not configured.
+
 ## Live rules and alerts
 
 The receiver loads YAML rules from `rules\` at startup. It evaluates supported raw SSH/FTP authentication failures and Apache access lines, as well as events carrying normalized fields such as `event_type`, `service`, `status_code`, and `dst_port`. Rule observations, alerts, and the 60-second per-rule/per-source-IP deduplication state are stored in SQLite.
@@ -72,8 +109,18 @@ python -m uvicorn receiver.app:app --host 127.0.0.1 --port 8000
 
 The JSON body contains the persisted alert fields (`id`, `rule_id`, `title`, `severity`, `mitre_tactic`, `src_ip`, `detail`, `triggered_at`, and `trigger_event_id`). Requests include a stable `Idempotency-Key` (`siem-alert-<id>`). Delivery is at-least-once, so webhook consumers should deduplicate by that key. `/health` reports whether delivery is enabled plus pending and delivered counts. Without `SIEM_ALERT_WEBHOOK_URL`, no webhook attempts are made.
 
+To smoke-test delivery, configure a webhook endpoint that you control, restart
+the receiver with `SIEM_ALERT_WEBHOOK_URL` set, and run the synthetic rule
+replay below. Confirm `/health` reports `alert_delivery.enabled` as `true`, the
+`delivered` count increases, and `pending` returns to zero. Do not send real
+SIEM alert data to a public test/request-bin service.
+
 Run the synthetic live-ingestion replay from the repository root to verify all eight rules:
 ```powershell
 $env:SIEM_INGEST_TOKEN = "<same-long-random-secret-on-agent-and-receiver>"
 python rules\test_rules_replay.py
 ```
+
+The replay sends synthetic events to the receiver and can create alerts in its
+database. Without a configured webhook, it tests rule evaluation and alert
+persistence, not webhook delivery.

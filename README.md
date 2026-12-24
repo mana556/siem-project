@@ -61,8 +61,8 @@
   - On Windows, Security, System, and Application Event Logs are collected automatically; record-ID checkpoints are stored transactionally with each spooled event.
   - Complete-line and restart behavior are covered by focused tests (`python agent/test_*.py`).
   - Unified agent entry point [agent/agent.py](agent/agent.py) starts configuration, collectors, and sender together.
-  - Previously verified live across a distributed environment (Kali Linux agent ➔ Tailscale ➔ Windows host receiver); that run preceded the newly required Bearer token and HTTPS-only remote sender policy.
-  - Verified the elevated Windows agent delivered Security Event 4625 with channel, event ID, record ID, provider, timestamp, and message; re-run this check through authenticated HTTPS after deployment.
+  - Verified authenticated live Kali ingestion through Tailscale HTTPS and remote Windows agent ingestion through Tailscale; the remote Windows agent delivered Application events with `202 Accepted` and its spool drained to zero.
+  - Previously verified local elevated Windows collection from Security, System, and Application channels. Recheck Security and System explicitly on each remote Windows host; a zero spool alone does not prove that every channel produced an event.
 - Missing / next:
   - Windows Event Log collection is limited to Security, System, and Application; other channels are not discovered.
   - File sources remain explicitly configured; there is no directory scanning or centralized agent configuration/update management.

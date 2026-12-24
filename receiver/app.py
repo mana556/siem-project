@@ -1,5 +1,6 @@
 import asyncio
 import contextlib
+import hmac
 import logging
 import os
 from dataclasses import dataclass
@@ -7,7 +8,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 
 import aiosqlite
-from fastapi import FastAPI, HTTPException, Query, status
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, status
 from pydantic import BaseModel, Field
 
 from receiver.db import (
@@ -32,6 +33,7 @@ FLUSH_INTERVAL_SEC = 0.05
 RETENTION_INTERVAL_SEC = 24 * 60 * 60
 
 logger = logging.getLogger(__name__)
+INGEST_TOKEN = os.environ.get("SIEM_INGEST_TOKEN")
 
 
 class EventIn(BaseModel):
@@ -158,6 +160,29 @@ async def lifespan(app: FastAPI):
 app = FastAPI(title="SIEM Async Queue Receiver", lifespan=lifespan)
 
 
+def require_ingest_token(authorization: Optional[str] = Header(default=None)) -> None:
+    if not INGEST_TOKEN:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Ingestion authentication is not configured.",
+        )
+
+    scheme, separator, supplied_token = (authorization or "").partition(" ")
+    if (
+        scheme.lower() != "bearer"
+        or not separator
+        or not hmac.compare_digest(
+            supplied_token.encode("utf-8"),
+            INGEST_TOKEN.encode("utf-8"),
+        )
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="A valid Bearer token is required.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+
 @app.get("/health")
 async def health():
     stats = await get_stats(app.state.db)
@@ -183,7 +208,11 @@ async def list_alerts(
     }
 
 
-@app.post("/ingest", status_code=status.HTTP_202_ACCEPTED)
+@app.post(
+    "/ingest",
+    status_code=status.HTTP_202_ACCEPTED,
+    dependencies=[Depends(require_ingest_token)],
+)
 async def ingest(event: EventIn):
     payload = event.payload
     if any(field in payload for field in REQUIRED_FIELDS):

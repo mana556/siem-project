@@ -1,13 +1,31 @@
 import glob
+import ipaddress
 import os
 import time
 import uuid
 from collections import defaultdict
+from urllib.parse import urlsplit
+
 import httpx
 import yaml
 
 INGEST_URL = os.getenv("SIEM_INGEST_URL", "http://127.0.0.1:8000/ingest")
 ALERTS_URL = f"{INGEST_URL.rsplit('/', 1)[0]}/alerts"
+INGEST_TOKEN = os.getenv("SIEM_INGEST_TOKEN")
+
+
+def require_secure_ingest_url(url):
+    parsed_url = urlsplit(url)
+    if parsed_url.scheme == "https" and parsed_url.hostname:
+        return
+    if parsed_url.scheme == "http" and parsed_url.hostname:
+        try:
+            is_loopback = ipaddress.ip_address(parsed_url.hostname).is_loopback
+        except ValueError:
+            is_loopback = parsed_url.hostname.lower() == "localhost"
+        if is_loopback:
+            return
+    raise ValueError("Remote rule-replay URLs must use HTTPS.")
 
 
 def load_rules(path="rules/*.yml"):
@@ -155,6 +173,10 @@ def evaluate_rules(rules, events):
 
 
 def main():
+    if not INGEST_TOKEN:
+        raise RuntimeError("Set SIEM_INGEST_TOKEN before running the rule replay.")
+    require_secure_ingest_url(INGEST_URL)
+
     rules = load_rules()
     print(f"Loaded {len(rules)} rules from rules/")
 
@@ -166,7 +188,10 @@ def main():
     events = build_lab_events(ssh_ip, nikto_ip, scanner_ip)
     agent_id = f"rule-replay-{network & 0xFFFFFFFF:x}"
     sent = 0
-    with httpx.Client(timeout=5.0) as client:
+    with httpx.Client(
+        timeout=5.0,
+        headers={"Authorization": f"Bearer {INGEST_TOKEN}"},
+    ) as client:
         previous = client.get(
             ALERTS_URL, params={"limit": 1}
         ).json()["alerts"]

@@ -3,15 +3,16 @@
 ## Architecture & Component Pipeline
 
 ```
-[ Agents ] ──> [ FastAPI /ingest: validate + enrich + live rule evaluation ]
-                                      ▲                                  │
-                                      │                                  ▼
-                              [ YAML rules ]             [ Per-worker batch queues ]
-                                                                         │
-                     [ GET /health, GET /alerts ] <── [ SQLite events, alerts, outbox ]
-                                                                         │
-                                                                         ▼
-                                      [ Optional webhook worker ──> endpoint ]
+[ Agents ] ──HTTPS/localhost HTTP──> [ FastAPI /ingest: auth, validate, enrich ]
+                                                   │
+                                  [ Per-worker queue + live YAML rule evaluation ]
+                                                   │
+                             [ SQLite events, observations, alerts, webhook outbox ]
+                                     ▲                                │
+                              [ YAML rules ]                         ▼
+                                                   [ Optional webhook worker ]
+
+                           GET /health and GET /alerts read receiver status/data
 ```
 
 ## User stories and implementation status
@@ -23,9 +24,10 @@
 - Done:
   - Shared event contract and validation rules exist in [shared/schema.py](shared/schema.py).
   - Agent events include `agent_id`, `seq`, `ts_utc`, `source`, and `raw_msg`.
-  - Agent and receiver components support HTTP communication over Tailscale / LAN / localhost.
+  - Remote agent ingestion uses a shared Bearer token and certificate-verified HTTPS; plain HTTP is restricted to loopback.
+  - Tailscale Serve can expose a loopback-bound receiver over HTTPS.
+  - Optional `src_ip`, `geo_country`, `geo_city`, `geo_lat`, and `geo_lon` fields cover receiver enrichment.
 - Missing / next:
-  - No application-level authentication or TLS is configured. Tailscale encrypts traffic within its network, but direct HTTP over a LAN is not encrypted.
   - Consider schema versioning and documenting receiver-added fields if downstream consumers need a stable enriched-event contract.
 
 ### US2 - Async queue receiver + real-time DB
@@ -38,7 +40,7 @@
   - Background writer with 100-event batches and a 50 ms flush interval.
   - Multiple workers can write to the same local SQLite WAL database; SQLite serializes commits across connections.
   - `/ingest` acknowledges only after commit; SQLite uses `synchronous=FULL`.
-  - Burst test delivered 300/300 HTTP requests successfully (`python receiver/test_burst.py`).
+  - Burst test delivers 300 events using `SIEM_INGEST_TOKEN`; remote test URLs must use HTTPS.
   - Expired live events are archived daily after 90 days to `receiver/archive/events_archive.db`, then removed from the live `events` table.
   - Live health check on 2026-12-24 returned `status=ok` with `queue_depth=0`.
 - Missing / next:
@@ -59,8 +61,8 @@
   - On Windows, Security, System, and Application Event Logs are collected automatically; record-ID checkpoints are stored transactionally with each spooled event.
   - Complete-line and restart behavior are covered by focused tests (`python agent/test_*.py`).
   - Unified agent entry point [agent/agent.py](agent/agent.py) starts configuration, collectors, and sender together.
-  - Successfully verified live across a distributed environment (Kali Linux agent ➔ Tailscale ➔ Windows host receiver).
-  - Verified the elevated Windows agent delivered Security Event 4625; the receiver accepted it with HTTP 202 and logged its channel, event ID, record ID, provider, timestamp, and message.
+  - Previously verified live across a distributed environment (Kali Linux agent ➔ Tailscale ➔ Windows host receiver); that run preceded the newly required Bearer token and HTTPS-only remote sender policy.
+  - Verified the elevated Windows agent delivered Security Event 4625 with channel, event ID, record ID, provider, timestamp, and message; re-run this check through authenticated HTTPS after deployment.
 - Missing / next:
   - Windows Event Log collection is limited to Security, System, and Application; other channels are not discovered.
   - File sources remain explicitly configured; there is no directory scanning or centralized agent configuration/update management.
@@ -85,7 +87,7 @@
   - Eight YAML detection rules in [rules/](rules/) cover SSH, HTTP, FTP, Nikto, web 404, method enumeration, and port scanning.
   - Rules include severity, MITRE tactic and description metadata.
   - The receiver loads rules at startup and evaluates normalized events in the same SQLite transaction as event ingestion.
-  - Alerts are persisted and available through `GET /alerts`; `python rules/test_rules_replay.py` sends synthetic events through live ingestion and verifies all eight rules.
+  - Alerts are persisted and available through `GET /alerts`; `python rules/test_rules_replay.py` sends synthetic events through live ingestion and verifies all eight rules (set `SIEM_INGEST_TOKEN` first).
   - When configured, a generic HTTP webhook receives alerts from a SQLite outbox committed with the alert. Failed deliveries retry with exponential backoff; an optional bearer token is supported.
 - Missing / next:
   - Raw-message normalization currently supports SSH/FTP authentication failures and Apache-style access lines; other event types need structured fields or additional parsers.

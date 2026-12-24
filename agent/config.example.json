@@ -2,14 +2,13 @@
   "agent_id": "kali-yourname",
   "host_url": "http://127.0.0.1:8000/ingest",
   "sources": [
-    {"name": "auth.log", "path": "/var/log/auth.log"},
-    {"name": "syslog", "path": "/var/log/syslog"},
-    {"name": "web", "path": "/var/log/apache2/access.log"}
+    {"name": "auth.log", "path": "test_logs/auth.log"}
   ],
   "windows_event_channels": ["Security", "System", "Application"],
   "state_db": "agent_state.db",
   "batch_size": 50,
   "backoff_min": 1,
   "backoff_max": 30,
-  "request_timeout": 5
+  "request_timeout": 5,
+  "tls_ca_file": null
 }

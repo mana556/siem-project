@@ -44,6 +44,8 @@ def main():
         backoff_min=cfg["backoff_min"],
         backoff_max=cfg["backoff_max"],
         timeout=cfg["request_timeout"],
+        auth_token=cfg["ingest_token"],
+        tls_ca_file=cfg["tls_ca_file"],
     )
 
     for c in collectors:

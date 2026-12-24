@@ -1,5 +1,7 @@
 import asyncio
+import ipaddress
 import os
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -7,6 +9,21 @@ BASE_URL = os.environ.get("SIEM_TEST_BASE_URL", "http://127.0.0.1:8000")
 URL = f"{BASE_URL}/ingest"
 HEALTH_URL = f"{BASE_URL}/health"
 TOTAL_EVENTS = 300
+INGEST_TOKEN = os.environ.get("SIEM_INGEST_TOKEN")
+
+
+def require_secure_base_url(base_url: str) -> None:
+    parsed_url = urlsplit(base_url)
+    if parsed_url.scheme == "https" and parsed_url.hostname:
+        return
+    if parsed_url.scheme == "http" and parsed_url.hostname:
+        try:
+            is_loopback = ipaddress.ip_address(parsed_url.hostname).is_loopback
+        except ValueError:
+            is_loopback = parsed_url.hostname.lower() == "localhost"
+        if is_loopback:
+            return
+    raise ValueError("Remote burst-test URLs must use HTTPS.")
 
 
 async def send_one(client: httpx.AsyncClient, idx: int) -> int:
@@ -40,7 +57,14 @@ async def reject_invalid_agent_event(client: httpx.AsyncClient) -> None:
 
 
 async def main() -> None:
-    async with httpx.AsyncClient(timeout=10.0) as client:
+    require_secure_base_url(BASE_URL)
+    if not INGEST_TOKEN:
+        raise RuntimeError("Set SIEM_INGEST_TOKEN before running the burst test.")
+
+    async with httpx.AsyncClient(
+        timeout=10.0,
+        headers={"Authorization": f"Bearer {INGEST_TOKEN}"},
+    ) as client:
         before = (await client.get(HEALTH_URL)).json()["db"]
         await reject_invalid_agent_event(client)
         statuses = await asyncio.gather(

@@ -1,5 +1,7 @@
 import os
+import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 from fastapi.testclient import TestClient
@@ -7,18 +9,60 @@ from fastapi.testclient import TestClient
 from agent import config as agent_config
 from agent.sender import Sender
 from receiver import app as receiver_app
+from receiver.db import init_db
 
 
 class IngestAuthenticationTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.original_token = receiver_app.INGEST_TOKEN
+        while not receiver_app.event_queue.empty():
+            receiver_app.event_queue.get_nowait()
+            receiver_app.event_queue.task_done()
+        cls.temp_dir = tempfile.TemporaryDirectory()
+        db_path = Path(cls.temp_dir.name) / "events.db"
+
+        async def init_test_db():
+            return await init_db(str(db_path))
+
+        cls.init_db_patcher = patch.object(
+            receiver_app, "init_db", side_effect=init_test_db
+        )
+        cls.db_path_patcher = patch.object(receiver_app, "DB_PATH", str(db_path))
+        cls.archive_path_patcher = patch.object(
+            receiver_app, "ARCHIVE_DB_PATH", Path(cls.temp_dir.name) / "archive.db"
+        )
+        cls.webhook_env_patcher = patch.dict(os.environ, {"SIEM_ALERT_WEBHOOK_URL": ""})
+        cls.init_db_patcher.start()
+        cls.db_path_patcher.start()
+        cls.archive_path_patcher.start()
+        cls.webhook_env_patcher.start()
+        cls.client = TestClient(receiver_app.app)
+        cls.client.__enter__()
+
     def setUp(self):
         self.original_token = receiver_app.INGEST_TOKEN
-        self.client = TestClient(receiver_app.app)
+        while not receiver_app.event_queue.empty():
+            receiver_app.event_queue.get_nowait()
+            receiver_app.event_queue.task_done()
 
     def tearDown(self):
         receiver_app.INGEST_TOKEN = self.original_token
         while not receiver_app.event_queue.empty():
             receiver_app.event_queue.get_nowait()
             receiver_app.event_queue.task_done()
+
+    @classmethod
+    def tearDownClass(cls):
+        receiver_app.INGEST_TOKEN = cls.original_token
+        cls.client.__exit__(None, None, None)
+        cls.webhook_env_patcher.stop()
+        cls.archive_path_patcher.stop()
+        cls.db_path_patcher.stop()
+        cls.init_db_patcher.stop()
+        cls.temp_dir.cleanup()
+        super().tearDownClass()
 
     def _post_event(self, headers=None):
         return self.client.post(

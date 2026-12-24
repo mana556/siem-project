@@ -8,6 +8,9 @@ DEFAULTS = {
     "agent_id": socket.gethostname(),
     "host_url": "http://127.0.0.1:8000/ingest",
     "sources": [{"name": "auth.log", "path": "test_logs/auth.log"}],
+    "windows_event_channels": (
+        ["Security", "System", "Application"] if os.name == "nt" else []
+    ),
     "state_db": "agent_state.db",
     "batch_size": 50,
     "backoff_min": 1,

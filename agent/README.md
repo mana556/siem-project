@@ -18,6 +18,7 @@ siem-project/
 ├── agent/                    the agent (this is what runs on each machine)
 │   ├── agent.py              starts collectors + sender
 │   ├── collectors.py         reads log files (bookmark, rotation, complete lines only)
+│   ├── windows_event_collector.py  reads selected Windows Event Log channels
 │   ├── spool.py              local SQLite queue: seq numbers + read positions
 │   ├── sender.py             POST + retry/backoff + ack
 │   ├── config.py             loads config.json
@@ -43,9 +44,25 @@ mkdir agent\test_logs
 type nul > agent\test_logs\auth.log
 pip install -r receiver\requirements.txt
 ```
+For the Windows simulated-log demo, set `sources` in `agent\config.json` to:
+```json
+"sources": [
+  {"name": "auth.log", "path": "test_logs/auth.log"}
+]
+```
+
+### Windows Event Log collection
+
+On Windows, the agent automatically collects the `Security`, `System`, and `Application` channels configured in `windows_event_channels`. The first run bookmarks each channel's latest record to avoid replaying the entire existing log; later events are stored in the local spool with their record-ID checkpoint. The agent uses the built-in PowerShell `Get-WinEvent` command and needs no extra Python package.
+
+For a Windows-only setup, set `"sources": []` if you do not also want file collectors. To change the selected channels, edit `windows_event_channels` in `agent\config.json`. Kali/Linux agents ignore Windows channels and continue using configured file sources.
+
+Reading the `Security` channel requires appropriate Windows permissions, typically running the agent elevated. If access is denied, the agent reports the channel error and retries with backoff; the other channels and file collectors continue independently.
+
 Tailscale Serve does not require opening the receiver's loopback port in the
-Windows firewall. For direct LAN HTTPS only, allow the TLS port from the
-specific trusted LAN addresses; do not open an unencrypted remote HTTP port.
+Windows firewall. For direct LAN HTTPS, allow the TLS port only from specific
+trusted LAN addresses; do not expose an unencrypted remote HTTP port. Remote
+agents must use the receiver's HTTPS URL in `host_url`.
 
 ## Demo A: everything on the PC (simulated log)
 

@@ -4,6 +4,7 @@
   "sources": [
     {"name": "auth.log", "path": "test_logs/auth.log"}
   ],
+  "windows_event_channels": ["Security", "System", "Application"],
   "state_db": "agent_state.db",
   "batch_size": 50,
   "backoff_min": 1,

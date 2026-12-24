@@ -1,10 +1,23 @@
 import json
 import os
-from typing import Any, Dict, List
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence
 
 import aiosqlite
 
+from receiver.detection import event_matches_rule, max_rule_window, normalize_event
+
 DB_PATH = os.getenv("SIEM_DB_PATH", "receiver/siem_events.db")
+ARCHIVE_DB_PATH = Path(
+    os.getenv(
+        "SIEM_ARCHIVE_DB_PATH",
+        str(Path(__file__).resolve().parent / "archive" / "events_archive.db"),
+    )
+)
+RETENTION_DAYS = 90
+ARCHIVE_BATCH_SIZE = 500
+ALERT_DEDUP_WINDOW_SECONDS = 60
 
 CREATE_TABLE_SQL = """
 CREATE TABLE IF NOT EXISTS events (
@@ -17,39 +30,492 @@ CREATE TABLE IF NOT EXISTS events (
 );
 """
 
+CREATE_RETENTION_INDEX_SQL = """
+CREATE INDEX IF NOT EXISTS idx_events_received_at_id
+ON events (received_at, id);
+"""
+
+CREATE_ARCHIVE_TABLE_SQL = """
+CREATE TABLE IF NOT EXISTS archived_events (
+    original_id INTEGER PRIMARY KEY,
+    received_at TEXT NOT NULL,
+    host TEXT,
+    source TEXT,
+    severity TEXT,
+    payload TEXT NOT NULL
+);
+"""
+
+CREATE_ALERTS_TABLE_SQL = """
+CREATE TABLE IF NOT EXISTS alerts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    rule_id TEXT NOT NULL,
+    title TEXT NOT NULL,
+    severity TEXT NOT NULL,
+    mitre_tactic TEXT,
+    src_ip TEXT NOT NULL,
+    detail TEXT NOT NULL,
+    triggered_at TEXT NOT NULL,
+    trigger_event_id INTEGER NOT NULL
+);
+"""
+
+CREATE_ALERT_DEDUP_TABLE_SQL = """
+CREATE TABLE IF NOT EXISTS alert_dedup (
+    rule_id TEXT NOT NULL,
+    src_ip TEXT NOT NULL,
+    last_alerted_at TEXT NOT NULL,
+    PRIMARY KEY (rule_id, src_ip)
+);
+"""
+
+CREATE_RULE_OBSERVATIONS_TABLE_SQL = """
+CREATE TABLE IF NOT EXISTS rule_observations (
+    rule_id TEXT NOT NULL,
+    src_ip TEXT NOT NULL,
+    event_id INTEGER NOT NULL,
+    observed_at TEXT NOT NULL,
+    dst_port INTEGER,
+    PRIMARY KEY (rule_id, event_id)
+);
+"""
+
+CREATE_RULE_OBSERVATIONS_INDEX_SQL = """
+CREATE INDEX IF NOT EXISTS idx_rule_observations_window
+ON rule_observations (rule_id, src_ip, observed_at);
+"""
+
+CREATE_ALERTS_INDEX_SQL = """
+CREATE INDEX IF NOT EXISTS idx_alerts_triggered_at
+ON alerts (triggered_at, id);
+"""
+
+CREATE_ALERT_OUTBOX_TABLE_SQL = """
+CREATE TABLE IF NOT EXISTS alert_outbox (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    alert_id INTEGER NOT NULL UNIQUE,
+    payload TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    attempt_count INTEGER NOT NULL DEFAULT 0,
+    next_attempt_at TEXT NOT NULL,
+    lease_until TEXT,
+    delivered_at TEXT,
+    last_error TEXT
+);
+"""
+
+CREATE_ALERT_OUTBOX_INDEX_SQL = """
+CREATE INDEX IF NOT EXISTS idx_alert_outbox_pending
+ON alert_outbox (delivered_at, next_attempt_at, lease_until, id);
+"""
+
 
 async def init_db(db_path: str = DB_PATH) -> aiosqlite.Connection:
     conn = await aiosqlite.connect(db_path)
-    await conn.execute("PRAGMA journal_mode=WAL;")
-    await conn.execute("PRAGMA synchronous=NORMAL;")
     await conn.execute("PRAGMA busy_timeout=5000;")
+    await conn.execute("PRAGMA journal_mode=WAL;")
+    await conn.execute("PRAGMA synchronous=FULL;")
     await conn.execute(CREATE_TABLE_SQL)
+    await conn.execute(CREATE_RETENTION_INDEX_SQL)
+    await conn.execute(CREATE_ALERTS_TABLE_SQL)
+    await conn.execute(CREATE_ALERT_DEDUP_TABLE_SQL)
+    await conn.execute(CREATE_RULE_OBSERVATIONS_TABLE_SQL)
+    await conn.execute(CREATE_RULE_OBSERVATIONS_INDEX_SQL)
+    await conn.execute(CREATE_ALERTS_INDEX_SQL)
+    await conn.execute(CREATE_ALERT_OUTBOX_TABLE_SQL)
+    await conn.execute(CREATE_ALERT_OUTBOX_INDEX_SQL)
     await conn.commit()
     return conn
 
 
 async def insert_batch(
-    conn: aiosqlite.Connection, batch: List[Dict[str, Any]]
-) -> int:
-    rows = [
-        (
-            item["received_at"],
-            item.get("host"),
-            item.get("source"),
-            item.get("severity"),
-            json.dumps(item["payload"]),
+    conn: aiosqlite.Connection,
+    batch: List[Dict[str, Any]],
+    rules: Sequence[Dict[str, Any]] = (),
+    webhook_enabled: bool = False,
+) -> List[Dict[str, Any]]:
+    alerts = []
+    observation_window = max_rule_window(rules)
+    try:
+        for item in batch:
+            cursor = await conn.execute(
+                """
+                INSERT INTO events (received_at, host, source, severity, payload)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (
+                    item["received_at"],
+                    item.get("host"),
+                    item.get("source"),
+                    item.get("severity"),
+                    json.dumps(item["payload"]),
+                ),
+            )
+            if rules:
+                alerts.extend(
+                    await _evaluate_event(
+                        conn,
+                        cursor.lastrowid,
+                        item["received_at"],
+                        item.get("source"),
+                        item["payload"],
+                        rules,
+                        webhook_enabled,
+                    )
+                )
+
+        if observation_window and batch:
+            latest = max(
+                datetime.fromisoformat(item["received_at"]) for item in batch
+            )
+            cutoff = (
+                latest - timedelta(seconds=observation_window)
+            ).astimezone(timezone.utc).isoformat()
+            await conn.execute(
+                "DELETE FROM rule_observations WHERE observed_at < ?", (cutoff,)
+            )
+        await conn.commit()
+    except aiosqlite.Error:
+        await conn.rollback()
+        raise
+    return alerts
+
+
+async def _evaluate_event(
+    conn: aiosqlite.Connection,
+    event_id: int,
+    received_at: str,
+    source: str,
+    payload: Dict[str, Any],
+    rules: Sequence[Dict[str, Any]],
+    webhook_enabled: bool,
+) -> List[Dict[str, Any]]:
+    event = normalize_event(payload, source)
+    if not event:
+        return []
+
+    src_ip = event.get("source_ip")
+    if not isinstance(src_ip, str) or not src_ip:
+        return []
+
+    observed_at = datetime.fromisoformat(received_at).astimezone(timezone.utc)
+    observed_text = observed_at.isoformat()
+    generated = []
+    for rule in rules:
+        condition = rule["condition"]
+        if not event_matches_rule(event, condition):
+            continue
+
+        dst_port = event.get("dst_port")
+        if dst_port is not None:
+            try:
+                dst_port = int(dst_port)
+            except (TypeError, ValueError):
+                dst_port = None
+
+        await conn.execute(
+            """
+            INSERT OR IGNORE INTO rule_observations
+                (rule_id, src_ip, event_id, observed_at, dst_port)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (rule["id"], src_ip, event_id, observed_text, dst_port),
         )
-        for item in batch
-    ]
-    await conn.executemany(
+
+        window = condition.get("window_seconds", 60)
+        cutoff = (observed_at - timedelta(seconds=window)).isoformat()
+        if "distinct_ports_threshold" in condition:
+            async with conn.execute(
+                """
+                SELECT COUNT(*), COUNT(DISTINCT dst_port)
+                FROM rule_observations
+                WHERE rule_id = ? AND src_ip = ? AND observed_at >= ?
+                """,
+                (rule["id"], src_ip, cutoff),
+            ) as cursor:
+                count, distinct_ports = await cursor.fetchone()
+            threshold_met = (
+                distinct_ports >= condition["distinct_ports_threshold"]
+            )
+            detail = (
+                f"matched {count} events across {distinct_ports} distinct ports"
+            )
+        else:
+            async with conn.execute(
+                """
+                SELECT COUNT(*)
+                FROM rule_observations
+                WHERE rule_id = ? AND src_ip = ? AND observed_at >= ?
+                """,
+                (rule["id"], src_ip, cutoff),
+            ) as cursor:
+                count = (await cursor.fetchone())[0]
+            threshold_met = count >= condition.get("threshold", 1)
+            detail = f"matched {count} events"
+
+        if not threshold_met:
+            continue
+
+        async with conn.execute(
+            """
+            SELECT last_alerted_at FROM alert_dedup
+            WHERE rule_id = ? AND src_ip = ?
+            """,
+            (rule["id"], src_ip),
+        ) as cursor:
+            last_alerted = await cursor.fetchone()
+        if last_alerted:
+            elapsed = (
+                observed_at - datetime.fromisoformat(last_alerted[0])
+            ).total_seconds()
+            if 0 <= elapsed < ALERT_DEDUP_WINDOW_SECONDS:
+                continue
+
+        alert = {
+            "rule_id": rule["id"],
+            "title": rule["title"],
+            "severity": rule["severity"],
+            "mitre_tactic": rule.get("mitre_tactic"),
+            "src_ip": src_ip,
+            "detail": detail,
+            "triggered_at": observed_text,
+            "trigger_event_id": event_id,
+        }
+        alert_cursor = await conn.execute(
+            """
+            INSERT INTO alerts
+                (rule_id, title, severity, mitre_tactic, src_ip, detail,
+                 triggered_at, trigger_event_id)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                alert["rule_id"],
+                alert["title"],
+                alert["severity"],
+                alert["mitre_tactic"],
+                alert["src_ip"],
+                alert["detail"],
+                alert["triggered_at"],
+                alert["trigger_event_id"],
+            ),
+        )
+        alert["id"] = alert_cursor.lastrowid
+        await conn.execute(
+            """
+            INSERT INTO alert_dedup(rule_id, src_ip, last_alerted_at)
+            VALUES (?, ?, ?)
+            ON CONFLICT(rule_id, src_ip)
+            DO UPDATE SET last_alerted_at = excluded.last_alerted_at
+            """,
+            (rule["id"], src_ip, observed_text),
+        )
+        if webhook_enabled:
+            now_text = datetime.now(timezone.utc).isoformat()
+            await conn.execute(
+                """
+                INSERT INTO alert_outbox
+                    (alert_id, payload, created_at, next_attempt_at)
+                VALUES (?, ?, ?, ?)
+                """,
+                (alert["id"], json.dumps(alert), now_text, now_text),
+            )
+        generated.append(alert)
+
+    return generated
+
+
+async def claim_alert_delivery(
+    conn: aiosqlite.Connection,
+    now: Optional[datetime] = None,
+    lease_seconds: int = 30,
+) -> Optional[Dict[str, Any]]:
+    current = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    current_text = current.isoformat()
+    lease_until = (current + timedelta(seconds=lease_seconds)).isoformat()
+    try:
+        await conn.execute("BEGIN IMMEDIATE")
+        async with conn.execute(
+            """
+            SELECT id, alert_id, payload, attempt_count
+            FROM alert_outbox
+            WHERE delivered_at IS NULL
+              AND next_attempt_at <= ?
+              AND (lease_until IS NULL OR lease_until <= ?)
+            ORDER BY id
+            LIMIT 1
+            """,
+            (current_text, current_text),
+        ) as cursor:
+            row = await cursor.fetchone()
+        if row is None:
+            await conn.commit()
+            return None
+
+        await conn.execute(
+            """
+            UPDATE alert_outbox
+            SET attempt_count = attempt_count + 1, lease_until = ?
+            WHERE id = ?
+            """,
+            (lease_until, row[0]),
+        )
+        await conn.commit()
+    except aiosqlite.Error:
+        await conn.rollback()
+        raise
+
+    return {
+        "id": row[0],
+        "alert_id": row[1],
+        "payload": json.loads(row[2]),
+        "attempt_count": row[3] + 1,
+    }
+
+
+async def complete_alert_delivery(
+    conn: aiosqlite.Connection, delivery_id: int
+) -> None:
+    await conn.execute(
         """
-        INSERT INTO events (received_at, host, source, severity, payload)
-        VALUES (?, ?, ?, ?, ?)
+        UPDATE alert_outbox
+        SET delivered_at = ?, lease_until = NULL, last_error = NULL
+        WHERE id = ? AND delivered_at IS NULL
         """,
-        rows,
+        (datetime.now(timezone.utc).isoformat(), delivery_id),
     )
     await conn.commit()
-    return len(rows)
+
+
+async def retry_alert_delivery(
+    conn: aiosqlite.Connection,
+    delivery_id: int,
+    error: str,
+    retry_at: datetime,
+) -> None:
+    await conn.execute(
+        """
+        UPDATE alert_outbox
+        SET next_attempt_at = ?, lease_until = NULL, last_error = ?
+        WHERE id = ? AND delivered_at IS NULL
+        """,
+        (retry_at.astimezone(timezone.utc).isoformat(), error, delivery_id),
+    )
+    await conn.commit()
+
+
+async def get_alert_delivery_stats(conn: aiosqlite.Connection) -> Dict[str, int]:
+    async with conn.execute(
+        """
+        SELECT
+            COALESCE(SUM(CASE WHEN delivered_at IS NULL THEN 1 ELSE 0 END), 0),
+            COALESCE(SUM(CASE WHEN delivered_at IS NOT NULL THEN 1 ELSE 0 END), 0)
+        FROM alert_outbox
+        """
+    ) as cursor:
+        pending, delivered = await cursor.fetchone()
+    return {"pending": pending, "delivered": delivered}
+
+
+async def get_alerts(
+    conn: aiosqlite.Connection, limit: int = 100, after_id: int = 0
+) -> List[Dict[str, Any]]:
+    async with conn.execute(
+        """
+        SELECT id, rule_id, title, severity, mitre_tactic, src_ip, detail,
+               triggered_at, trigger_event_id
+        FROM alerts
+        WHERE id > ?
+        ORDER BY id DESC
+        LIMIT ?
+        """,
+        (after_id, limit),
+    ) as cursor:
+        rows = await cursor.fetchall()
+    return [
+        {
+            "id": row[0],
+            "rule_id": row[1],
+            "title": row[2],
+            "severity": row[3],
+            "mitre_tactic": row[4],
+            "src_ip": row[5],
+            "detail": row[6],
+            "triggered_at": row[7],
+            "trigger_event_id": row[8],
+        }
+        for row in rows
+    ]
+
+
+async def archive_expired_events(
+    db_path: str,
+    archive_path: str,
+    cutoff: datetime,
+    batch_size: int = ARCHIVE_BATCH_SIZE,
+) -> int:
+    if cutoff.tzinfo is None or cutoff.utcoffset() is None:
+        raise ValueError("cutoff must be timezone-aware")
+    if batch_size < 1:
+        raise ValueError("batch_size must be positive")
+
+    cutoff_text = cutoff.astimezone(timezone.utc).isoformat()
+    Path(archive_path).parent.mkdir(parents=True, exist_ok=True)
+    live_conn = await aiosqlite.connect(db_path)
+    try:
+        archive_conn = await aiosqlite.connect(archive_path)
+        try:
+            for conn in (live_conn, archive_conn):
+                await conn.execute("PRAGMA busy_timeout=5000;")
+                await conn.execute("PRAGMA synchronous=FULL;")
+            await archive_conn.execute(CREATE_ARCHIVE_TABLE_SQL)
+            await archive_conn.commit()
+
+            archived = 0
+            while True:
+                await live_conn.execute("BEGIN IMMEDIATE;")
+                async with live_conn.execute(
+                    """
+                    SELECT id, received_at, host, source, severity, payload
+                    FROM events
+                    WHERE received_at < ?
+                    ORDER BY received_at, id
+                    LIMIT ?
+                    """,
+                    (cutoff_text, batch_size),
+                ) as cursor:
+                    rows = await cursor.fetchall()
+
+                if not rows:
+                    await live_conn.rollback()
+                    break
+
+                try:
+                    await archive_conn.executemany(
+                        """
+                        INSERT OR IGNORE INTO archived_events
+                            (original_id, received_at, host, source, severity, payload)
+                        VALUES (?, ?, ?, ?, ?, ?)
+                        """,
+                        rows,
+                    )
+                    await archive_conn.commit()
+                    await live_conn.executemany(
+                        "DELETE FROM events WHERE id = ?",
+                        [(row[0],) for row in rows],
+                    )
+                    await live_conn.commit()
+                except aiosqlite.Error:
+                    await live_conn.rollback()
+                    await archive_conn.rollback()
+                    raise
+
+                archived += len(rows)
+
+            return archived
+        finally:
+            await archive_conn.close()
+    finally:
+        await live_conn.close()
 
 
 async def get_stats(conn: aiosqlite.Connection) -> Dict[str, Any]:

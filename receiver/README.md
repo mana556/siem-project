@@ -96,6 +96,139 @@ List recent alerts with:
 Invoke-RestMethod -Uri "http://127.0.0.1:8000/alerts"
 ```
 
+## US7 — Login-gated live dashboard
+
+The receiver serves a browser dashboard at `http://127.0.0.1:8000/dashboard`.
+Configure its independent login before starting the receiver:
+
+```powershell
+$env:SIEM_DASHBOARD_USERNAME = "analyst"
+$env:SIEM_DASHBOARD_PASSWORD = "<private dashboard password>"
+$env:SIEM_DASHBOARD_SESSION_SECRET = "<long random signing secret>"
+python -m uvicorn receiver.app:app --host 127.0.0.1 --port 8000
+```
+
+The dashboard uses an HttpOnly, SameSite=Strict, signed session cookie and a
+same-origin SSE stream. Keep the receiver loopback-bound and use the existing
+HTTPS/Tailscale guidance before accessing it remotely. The stream accepts
+`/api/stream?after_id=<event-id>` and honors `Last-Event-ID` on reconnects;
+events and any alerts created by those events are replayed from SQLite. Two
+logged-in tabs receive the same committed event stream independently. Chart.js
+is loaded from jsDelivr and is needed for the severity chart.
+
+### Test the dashboard and detection rules
+
+Use separate PowerShell terminals from the repository root. For a local-only test,
+use the same test ingest token in each terminal; do not use or commit a
+production token.
+
+**Terminal 1 — receiver and dashboard:**
+```powershell
+$env:SIEM_INGEST_TOKEN = "<same-local-test-token>"
+$env:SIEM_DASHBOARD_USERNAME = "analyst"
+$env:SIEM_DASHBOARD_PASSWORD = "<private dashboard password>"
+$env:SIEM_DASHBOARD_SESSION_SECRET = (python -c "import secrets; print(secrets.token_urlsafe(32))")
+python -m uvicorn receiver.app:app --host 127.0.0.1 --port 8000
+```
+
+Open `http://127.0.0.1:8000/dashboard` in two tabs and sign in to each.
+
+**Terminal 2 — replay synthetic events through the real `/ingest` pipeline:**
+```powershell
+$env:SIEM_INGEST_TOKEN = "<same-local-test-token>"
+python rules\test_rules_replay.py
+```
+
+The replay sends 96 synthetic events and should report `Replayed 96/96 events`
+and alerts for the configured rules. Both dashboard tabs should show the events
+and alerts, and the severity chart should update. To check SSE reconnect replay,
+put one tab offline in browser developer tools, run the replay again, then
+restore the tab's connection; it should receive the events it missed.
+
+### Test real Windows Event Logs
+
+This test sends harmless Application and System information events from the
+Windows Event Log. See [agent/README.md](../agent/README.md) for agent setup.
+In `agent\config.json`, use `host_url` `http://127.0.0.1:8000/ingest`, set
+`sources` to `[]` for Windows-only collection, and leave
+`windows_event_channels` set to `["Security", "System", "Application"]`.
+
+**Terminal 3 — agent:** Start an elevated PowerShell after the receiver is
+running, before creating the test events. On its first run, the agent bookmarks
+the current end of each channel so it does not replay the existing log.
+```powershell
+$env:SIEM_INGEST_TOKEN = "<same-local-test-token>"
+python agent\agent.py
+```
+
+**In another elevated PowerShell — create harmless events:**
+```powershell
+eventcreate /L APPLICATION /T INFORMATION /ID 121 /SO SIEMDashboardTest /D "Harmless SIEM dashboard test"
+eventcreate /L SYSTEM /T INFORMATION /ID 122 /SO SIEMDashboardTest /D "Harmless SIEM dashboard test"
+```
+
+After a few seconds, confirm the events appear in the dashboard's Live events
+feed and the agent spool drains. These information events test Windows
+collection and dashboard delivery; they are not expected to trigger alerts
+because the current detection rules do not parse Windows Event IDs. Security
+channel access generally requires an elevated agent; do not generate failed
+logons just to test collection.
+
+### Test real Kali logs
+
+This test sends actual local syslog and authentication log entries from a Kali
+machine to the receiver. Keep the receiver loopback-bound. With it running on
+the receiver PC, start Tailscale Serve in another PC terminal:
+```powershell
+tailscale serve 8000
+```
+
+Use the HTTPS hostname printed by Tailscale Serve as the Kali agent's
+`host_url`; do not use a remote plain-HTTP address. On Kali, install and start
+the log services, and grant the agent read access to the log files:
+```bash
+sudo apt install -y rsyslog openssh-server
+sudo systemctl enable --now rsyslog ssh
+sudo usermod -aG adm "$USER"
+```
+
+Log out and back in after adding the user to `adm`. Configure the Kali
+`agent/config.json` with the Tailscale HTTPS URL and file sources:
+```json
+{
+  "agent_id": "kali-yourname",
+  "host_url": "https://<tailscale-hostname>/ingest",
+  "sources": [
+    {"name": "auth.log", "path": "/var/log/auth.log"},
+    {"name": "syslog", "path": "/var/log/syslog"}
+  ],
+  "state_db": "agent_state.db",
+  "batch_size": 50,
+  "backoff_min": 1,
+  "backoff_max": 30,
+  "request_timeout": 5,
+  "tls_ca_file": null
+}
+```
+
+Start the agent before generating test entries; on first run, file collectors
+start at the end of each file:
+```bash
+export SIEM_INGEST_TOKEN='<same-local-test-token>'
+python3 agent.py
+```
+
+In another Kali terminal, write harmless new entries:
+```bash
+logger "SIEM Kali dashboard check $(date -Is)"
+sudo ls /tmp
+```
+
+After a few seconds, confirm the new events appear in the dashboard and the
+agent spool drains. These checks verify log collection and delivery; they do
+not necessarily trigger a detection alert. The agent's Kali setup is also
+described in [agent/README.md](../agent/README.md).
+
 ### Optional durable HTTP webhook
 
 Set these variables in the receiver's PowerShell session before starting Uvicorn. Alerts generated while the webhook is configured are added to a SQLite outbox in the same transaction as the alert; the background worker retries non-2xx and network failures with exponential backoff from 1 second up to 5 minutes. The `Authorization` header is omitted unless a bearer token is configured.
@@ -111,16 +244,7 @@ The JSON body contains the persisted alert fields (`id`, `rule_id`, `title`, `se
 
 To smoke-test delivery, configure a webhook endpoint that you control, restart
 the receiver with `SIEM_ALERT_WEBHOOK_URL` set, and run the synthetic rule
-replay below. Confirm `/health` reports `alert_delivery.enabled` as `true`, the
-`delivered` count increases, and `pending` returns to zero. Do not send real
+replay described above. Confirm `/health` reports
+`alert_delivery.enabled` as `true`, the `delivered` count increases, and
+`pending` returns to zero. Do not send real
 SIEM alert data to a public test/request-bin service.
-
-Run the synthetic live-ingestion replay from the repository root to verify all eight rules:
-```powershell
-$env:SIEM_INGEST_TOKEN = "<same-long-random-secret-on-agent-and-receiver>"
-python rules\test_rules_replay.py
-```
-
-The replay sends synthetic events to the receiver and can create alerts in its
-database. Without a configured webhook, it tests rule evaluation and alert
-persistence, not webhook delivery.

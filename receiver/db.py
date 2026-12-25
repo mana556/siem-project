@@ -447,6 +447,89 @@ async def get_alerts(
     ]
 
 
+async def get_dashboard_events(
+    conn: aiosqlite.Connection, after_id: int = 0, limit: int = 100
+) -> List[Dict[str, Any]]:
+    async with conn.execute(
+        """
+        SELECT id, received_at, host, source, severity, payload
+        FROM events
+        WHERE id > ?
+        ORDER BY id
+        LIMIT ?
+        """,
+        (after_id, limit),
+    ) as cursor:
+        rows = await cursor.fetchall()
+    return await _dashboard_events_with_alerts(conn, rows)
+
+
+async def get_recent_dashboard_events(
+    conn: aiosqlite.Connection, limit: int = 100
+) -> List[Dict[str, Any]]:
+    async with conn.execute(
+        """
+        SELECT id, received_at, host, source, severity, payload
+        FROM events
+        ORDER BY id DESC
+        LIMIT ?
+        """,
+        (limit,),
+    ) as cursor:
+        rows = list(reversed(await cursor.fetchall()))
+    return await _dashboard_events_with_alerts(conn, rows)
+
+
+async def _dashboard_events_with_alerts(
+    conn: aiosqlite.Connection, rows: Sequence[Sequence[Any]]
+) -> List[Dict[str, Any]]:
+    if not rows:
+        return []
+
+    event_ids = [row[0] for row in rows]
+    placeholders = ",".join("?" for _ in event_ids)
+    async with conn.execute(
+        f"""
+        SELECT id, rule_id, title, severity, mitre_tactic, src_ip, detail,
+               triggered_at, trigger_event_id
+        FROM alerts
+        WHERE trigger_event_id IN ({placeholders})
+        ORDER BY id
+        """,
+        event_ids,
+    ) as cursor:
+        alert_rows = await cursor.fetchall()
+
+    alerts_by_event: Dict[int, List[Dict[str, Any]]] = {}
+    for alert in alert_rows:
+        alerts_by_event.setdefault(alert[8], []).append(
+            {
+                "id": alert[0],
+                "rule_id": alert[1],
+                "title": alert[2],
+                "severity": alert[3],
+                "mitre_tactic": alert[4],
+                "src_ip": alert[5],
+                "detail": alert[6],
+                "triggered_at": alert[7],
+                "trigger_event_id": alert[8],
+            }
+        )
+
+    return [
+        {
+            "id": row[0],
+            "received_at": row[1],
+            "host": row[2],
+            "source": row[3],
+            "severity": row[4],
+            "payload": json.loads(row[5]),
+            "alerts": alerts_by_event.get(row[0], []),
+        }
+        for row in rows
+    ]
+
+
 async def archive_expired_events(
     db_path: str,
     archive_path: str,

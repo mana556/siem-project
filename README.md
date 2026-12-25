@@ -93,3 +93,12 @@
   - Raw-message normalization currently supports SSH/FTP authentication failures and Apache-style access lines; other event types need structured fields or additional parsers.
   - Delivery is at-least-once; webhook consumers should honor the stable `Idempotency-Key` header to avoid duplicates if the receiver restarts after a successful POST but before recording delivery.
   - Vendor-specific ticketing integrations and alert routing are not configured.
+
+### US7 - Login-gated live dashboard with replay
+
+**Status: Implemented**
+
+- Dashboard login uses separately configured username/password credentials and a signed HttpOnly session cookie.
+- The dashboard receives committed events and associated alerts over SSE; reconnects resume from the browser's last event ID, with `after_id` available for explicit replay.
+- The chart updates without animation as new alerts arrive.
+- Configure `SIEM_DASHBOARD_USERNAME`, `SIEM_DASHBOARD_PASSWORD`, and `SIEM_DASHBOARD_SESSION_SECRET` as described in [receiver/README.md](receiver/README.md).

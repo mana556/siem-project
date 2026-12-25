@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>SIEM Dashboard Login</title>
+  <style>
+    body { font: 16px system-ui, sans-serif; background: #101827; color: #e5e7eb; display: grid; min-height: 100vh; place-items: center; margin: 0; }
+    main { width: min(22rem, calc(100% - 3rem)); padding: 2rem; background: #1f2937; border-radius: 0.75rem; }
+    label { display: block; margin-top: 1rem; }
+    input, button { box-sizing: border-box; width: 100%; padding: 0.7rem; margin-top: 0.35rem; border-radius: 0.35rem; border: 1px solid #4b5563; }
+    button { margin-top: 1.25rem; background: #2563eb; color: white; border: 0; cursor: pointer; }
+    #error { color: #fca5a5; min-height: 1.5rem; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>SIEM Dashboard</h1>
+    <form id="login-form">
+      <label>Username<input name="username" autocomplete="username" required></label>
+      <label>Password<input name="password" type="password" autocomplete="current-password" required></label>
+      <button type="submit">Sign in</button>
+    </form>
+    <p id="error" role="alert"></p>
+  </main>
+  <script>
+    document.getElementById("login-form").addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const form = new FormData(event.currentTarget);
+      const response = await fetch("/api/login", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          username: form.get("username"),
+          password: form.get("password")
+        })
+      });
+      if (response.ok) {
+        window.location.assign("/dashboard");
+        return;
+      }
+      const message = response.status === 503
+        ? "Dashboard login is not configured on the receiver."
+        : "Sign-in failed. Check your username and password.";
+      document.getElementById("error").textContent = message;
+    });
+  </script>
+</body>
+</html>

@@ -100,5 +100,7 @@
 
 - Dashboard login uses separately configured username/password credentials and a signed HttpOnly session cookie.
 - The dashboard receives committed events and associated alerts over SSE; reconnects resume from the browser's last event ID, with `after_id` available for explicit replay.
-- The chart updates without animation as new alerts arrive.
+- The light SOC dashboard includes summary cards, an hourly event chart, alert-rule summary, source breakdown, live feed, and an alert-source GeoIP map when coordinates are available.
+- Charts update without animation as new events and alerts arrive.
 - Configure `SIEM_DASHBOARD_USERNAME`, `SIEM_DASHBOARD_PASSWORD`, and `SIEM_DASHBOARD_SESSION_SECRET` as described in [receiver/README.md](receiver/README.md).
+- Dashboard, synthetic rule-replay, GeoIP, Windows Event Log, and Kali log test steps are in [receiver/README.md](receiver/README.md); captures are in [screenshots/](screenshots/).

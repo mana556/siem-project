@@ -31,6 +31,7 @@ from receiver.db import (
     get_alert_delivery_stats,
     get_alerts,
     get_dashboard_events,
+    get_dashboard_summary,
     get_recent_dashboard_events,
     get_stats,
     init_db,
@@ -308,6 +309,14 @@ async def dashboard_events(
 ):
     return JSONResponse(
         {"events": await get_recent_dashboard_events(app.state.db, limit=limit)},
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+@app.get("/api/summary", dependencies=[Depends(require_dashboard_session)])
+async def dashboard_summary():
+    return JSONResponse(
+        await get_dashboard_summary(app.state.db),
         headers={"Cache-Control": "no-store"},
     )
 

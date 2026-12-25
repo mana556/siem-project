@@ -114,7 +114,10 @@ HTTPS/Tailscale guidance before accessing it remotely. The stream accepts
 `/api/stream?after_id=<event-id>` and honors `Last-Event-ID` on reconnects;
 events and any alerts created by those events are replayed from SQLite. Two
 logged-in tabs receive the same committed event stream independently. Chart.js
-is loaded from jsDelivr and is needed for the severity chart.
+and Leaflet are loaded from public CDNs; OpenStreetMap provides map tiles. The
+dashboard summarizes the last 24 hours. The origin map shows only alert-
+triggering sources with GeoIP coordinates; it remains empty when GeoIP data is
+unavailable or no alerting source has coordinates.
 
 ### Test the dashboard and detection rules
 
@@ -144,6 +147,53 @@ and alerts for the configured rules. Both dashboard tabs should show the events
 and alerts, and the severity chart should update. To check SSE reconnect replay,
 put one tab offline in browser developer tools, run the replay again, then
 restore the tab's connection; it should receive the events it missed.
+
+### Test the GeoIP attacker map
+
+The map needs the optional `geoip2` package and a GeoLite2 City database. The
+default database path is `data\GeoLite2-City.mmdb`; override it with
+`SIEM_GEOIP_DB_PATH` if needed. Do not commit the database file.
+
+With the local receiver running, send 12 synthetic SSH-failure events for a
+test source IP. This posts only to the loopback receiver; it does not connect
+to or probe the address in the events:
+```powershell
+$headers = @{ Authorization = "Bearer <same-local-test-token>" }
+for ($i = 1; $i -le 12; $i++) {
+    $port = 42000 + $i
+    $payload = @{
+        agent_id = "geoip-map-test"
+        seq = $i
+        ts_utc = (Get-Date).ToUniversalTime().ToString("o")
+        source = "auth.log"
+        raw_msg = "sshd: Failed password for test from 77.111.246.57 port $port ssh2"
+        event_type = "auth_failure"
+        service = "ssh"
+        source_ip = "77.111.246.57"
+        src_ip = "77.111.246.57"
+    }
+    $body = @{
+        host = "geoip-map-test"
+        source = "auth.log"
+        severity = "info"
+        payload = $payload
+    } | ConvertTo-Json -Depth 6
+    Invoke-RestMethod -Uri "http://127.0.0.1:8000/ingest" `
+        -Method Post -Headers $headers -ContentType "application/json" `
+        -Body $body | Out-Null
+}
+```
+
+Twelve events exceed the SSH rule's 10-event threshold, creating an alert so
+the alert-origin map can display its GeoIP point. The location is approximate;
+the local GeoLite2 database used for this test returned a U.S. location without
+a city. If no marker appears, check GeoIP configuration and that the alert was
+created. The existing 60-second alert deduplication can suppress a repeat
+alert for the same source IP.
+
+Captures from the local replay and GeoIP test are in
+[screenshots/](../screenshots/): [rule replay](../screenshots/01-rule-replay.png)
+and [requested IP location](../screenshots/02-requested-ip-location.png).
 
 ### Test real Windows Event Logs
 

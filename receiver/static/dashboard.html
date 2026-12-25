@@ -3,44 +3,205 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>SIEM Live Dashboard</title>
+  <title>SIEM Overview</title>
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
   <style>
-    body { font: 14px system-ui, sans-serif; background: #101827; color: #e5e7eb; margin: 0; }
-    header { display: flex; justify-content: space-between; align-items: center; padding: 1rem 2rem; background: #1f2937; }
-    main { max-width: 1100px; margin: 1.5rem auto; padding: 0 1rem; }
-    .grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 1rem; }
-    section { background: #1f2937; border-radius: 0.5rem; padding: 1rem; min-width: 0; }
-    #chart { max-height: 260px; }
-    ul { list-style: none; margin: 0; padding: 0; max-height: 420px; overflow: auto; }
-    li { border-top: 1px solid #374151; padding: 0.7rem 0; overflow-wrap: anywhere; }
-    .meta { color: #9ca3af; font-size: 0.8rem; }
-    .alert { color: #fca5a5; }
-    button { border: 0; border-radius: 0.3rem; padding: 0.5rem 0.8rem; cursor: pointer; }
-    @media (max-width: 700px) { .grid { grid-template-columns: 1fr; } header { padding: 1rem; } }
+    :root {
+      color-scheme: light;
+      font: 14px/1.5 Inter, "Segoe UI", system-ui, sans-serif;
+      color: #202b3c;
+      background: #f3f6fb;
+      --muted: #78869a;
+      --line: #e4e9f1;
+      --blue: #2874d0;
+      --teal: #0eaa9b;
+      --card-shadow: 0 1px 3px rgba(24, 39, 62, 0.06);
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; min-width: 320px; background: #f3f6fb; }
+    button { font: inherit; }
+    .topbar {
+      height: 66px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0 clamp(1rem, 3vw, 2.5rem);
+      background: #fff;
+      border-bottom: 1px solid var(--line);
+    }
+    .brand { display: flex; align-items: center; gap: 0.7rem; font-weight: 750; letter-spacing: 0.02em; }
+    .brand-mark { width: 30px; height: 30px; display: grid; place-items: center; border-radius: 9px; color: white; background: var(--blue); }
+    .brand-subtitle { display: block; color: var(--muted); font-size: 0.65rem; letter-spacing: 0.13em; font-weight: 650; }
+    .topbar-right { display: flex; align-items: center; gap: 1rem; }
+    .live-state { display: inline-flex; align-items: center; gap: 0.45rem; color: #178879; font-size: 0.82rem; font-weight: 650; }
+    .live-dot { width: 8px; height: 8px; border-radius: 50%; background: #15b89a; box-shadow: 0 0 0 3px #dff7f2; }
+    #logout { background: white; border: 1px solid var(--line); border-radius: 6px; padding: 0.45rem 0.75rem; color: #425168; cursor: pointer; }
+    main { max-width: 1440px; margin: 0 auto; padding: 1.6rem clamp(1rem, 3vw, 2.5rem) 2rem; }
+    .page-heading { display: flex; justify-content: space-between; align-items: end; gap: 1rem; margin-bottom: 1.15rem; }
+    h1 { margin: 0; font-size: 1.55rem; letter-spacing: -0.035em; }
+    .subheading { color: var(--muted); margin: 0.2rem 0 0; }
+    .period { border: 1px solid var(--line); background: white; padding: 0.4rem 0.7rem; border-radius: 6px; color: #526176; font-size: 0.82rem; white-space: nowrap; }
+    .kpis { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 1rem; margin-bottom: 1rem; }
+    .kpi, .card { background: #fff; border: 1px solid var(--line); border-radius: 8px; box-shadow: var(--card-shadow); }
+    .kpi { padding: 1rem 1.1rem; min-height: 116px; }
+    .kpi-label { color: var(--muted); font-size: 0.72rem; font-weight: 700; letter-spacing: 0.07em; text-transform: uppercase; }
+    .kpi-value { display: block; font-size: clamp(1.7rem, 3vw, 2.25rem); line-height: 1.15; font-weight: 760; letter-spacing: -0.04em; margin-top: 0.45rem; }
+    .kpi-note { display: block; color: var(--muted); font-size: 0.78rem; margin-top: 0.25rem; }
+    .dashboard-grid { display: grid; gap: 1rem; margin-bottom: 1rem; }
+    .primary-grid { grid-template-columns: minmax(0, 1.65fr) minmax(320px, 1fr); }
+    .secondary-grid { grid-template-columns: minmax(0, 1.35fr) minmax(300px, 0.85fr); }
+    .card { min-width: 0; padding: 1rem 1.1rem; }
+    .card-heading { display: flex; align-items: flex-start; justify-content: space-between; gap: 1rem; margin-bottom: 0.75rem; }
+    h2 { margin: 0; font-size: 0.98rem; letter-spacing: -0.01em; }
+    .card-subtitle { color: var(--muted); margin: 0.15rem 0 0; font-size: 0.78rem; }
+    .card-note { color: var(--muted); font-size: 0.74rem; white-space: nowrap; }
+    .chart-wrap { height: 285px; position: relative; }
+    #geo-map { height: 330px; border-radius: 6px; background: #e9eff6; z-index: 0; }
+    .map-empty { color: #566579; position: absolute; inset: 45% 1rem auto; text-align: center; pointer-events: none; z-index: 500; background: rgba(255,255,255,0.9); padding: 0.55rem; border-radius: 5px; }
+    .map-wrap { position: relative; }
+    .table-wrap { overflow: auto; }
+    table { width: 100%; border-collapse: collapse; text-align: left; }
+    th { color: var(--muted); font-size: 0.7rem; text-transform: uppercase; letter-spacing: 0.06em; font-weight: 700; padding: 0.55rem 0.6rem; border-bottom: 1px solid var(--line); white-space: nowrap; }
+    td { padding: 0.62rem 0.6rem; border-bottom: 1px solid #edf0f5; font-size: 0.81rem; vertical-align: middle; }
+    tbody tr:last-child td { border-bottom: 0; }
+    .rule-title { font-weight: 600; }
+    .severity { display: inline-block; border-radius: 999px; padding: 0.13rem 0.5rem; font-size: 0.68rem; font-weight: 750; text-transform: uppercase; background: #eef2f7; color: #607087; }
+    .severity.high, .severity.critical { background: #fff0ed; color: #c43e35; }
+    .severity.medium { background: #fff6df; color: #9a6a08; }
+    .severity.low { background: #eaf3ff; color: #2867a8; }
+    #source-chart-wrap { height: 235px; position: relative; }
+    .empty-row { color: var(--muted); text-align: center; padding: 1.5rem; }
+    .event-message { max-width: 560px; overflow-wrap: anywhere; color: #34445a; }
+    .event-meta { color: var(--muted); font-size: 0.75rem; white-space: nowrap; }
+    .event-table td { vertical-align: top; }
+    footer { padding: 0.8rem 0; color: var(--muted); font-size: 0.74rem; display: flex; justify-content: space-between; }
+    @media (max-width: 900px) {
+      .primary-grid, .secondary-grid { grid-template-columns: 1fr; }
+      .kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    }
+    @media (max-width: 560px) {
+      .topbar { height: 58px; padding: 0 0.85rem; }
+      .topbar-right { gap: 0.6rem; }
+      .live-state { font-size: 0; }
+      .live-dot { width: 9px; height: 9px; }
+      main { padding: 1rem 0.75rem; }
+      .kpis { gap: 0.55rem; }
+      .kpi { padding: 0.75rem; min-height: 102px; }
+      .kpi-label { font-size: 0.64rem; }
+      .card { padding: 0.8rem; }
+      .chart-wrap { height: 235px; }
+      #geo-map { height: 270px; }
+      .event-meta { white-space: normal; }
+      footer { gap: 0.5rem; flex-direction: column; }
+    }
   </style>
 </head>
 <body>
-  <header>
-    <h1>Live SIEM Dashboard</h1>
-    <div><span id="connection">Connecting…</span> <button id="logout">Sign out</button></div>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-mark" aria-hidden="true">S</span>
+      <span>SIEM<span class="brand-subtitle">SECURITY OVERVIEW</span></span>
+    </div>
+    <div class="topbar-right">
+      <span class="live-state"><span class="live-dot"></span><span id="connection">Connecting</span></span>
+      <button id="logout" type="button">Sign out</button>
+    </div>
   </header>
   <main>
-    <div class="grid">
-      <section>
-        <h2>Alerts by severity</h2>
-        <canvas id="chart" aria-label="Alert counts by severity"></canvas>
+    <div class="page-heading">
+      <div>
+        <h1>Security overview</h1>
+        <p class="subheading">Live view of ingested events and detected threats.</p>
+      </div>
+      <span class="period">Last 24 hours · <span id="updated-at">Loading</span></span>
+    </div>
+
+    <section class="kpis" aria-label="Security metrics">
+      <article class="kpi">
+        <span class="kpi-label">Access events</span>
+        <strong class="kpi-value" id="kpi-events">—</strong>
+        <span class="kpi-note">Events ingested</span>
+      </article>
+      <article class="kpi">
+        <span class="kpi-label">Threat events</span>
+        <strong class="kpi-value" id="kpi-alerts">—</strong>
+        <span class="kpi-note">Alerts generated by rules</span>
+      </article>
+      <article class="kpi">
+        <span class="kpi-label">High severity</span>
+        <strong class="kpi-value" id="kpi-high">—</strong>
+        <span class="kpi-note">High and critical alerts</span>
+      </article>
+      <article class="kpi">
+        <span class="kpi-label">Active hosts</span>
+        <strong class="kpi-value" id="kpi-hosts">—</strong>
+        <span class="kpi-note">Hosts seen in the last 24 hours</span>
+      </article>
+    </section>
+
+    <div class="dashboard-grid primary-grid">
+      <section class="card">
+        <div class="card-heading">
+          <div><h2>Events over time</h2><p class="card-subtitle">Hourly event volume</p></div>
+          <span class="card-note">UTC</span>
+        </div>
+        <div class="chart-wrap"><canvas id="timeline-chart" aria-label="Events per hour"></canvas></div>
       </section>
-      <section>
-        <h2>Live alerts</h2>
-        <ul id="alerts"></ul>
-      </section>
-      <section style="grid-column: 1 / -1">
-        <h2>Live events</h2>
-        <ul id="events"></ul>
+      <section class="card">
+        <div class="card-heading">
+          <div><h2>Attacker origins</h2><p class="card-subtitle">GeoIP locations for alert-triggering sources</p></div>
+          <span class="card-note" id="geo-count">0 locations</span>
+        </div>
+        <div class="map-wrap">
+          <div id="geo-map" aria-label="Map of geolocated event sources"></div>
+          <div class="map-empty" id="geo-empty">No GeoIP coordinates in this period.</div>
+        </div>
       </section>
     </div>
+
+    <div class="dashboard-grid secondary-grid">
+      <section class="card" id="alert-panel">
+        <div class="card-heading">
+          <div><h2>Alert summary</h2><p class="card-subtitle">Rules with the most alerts in this period</p></div>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Rule</th><th>Severity</th><th>Alerts</th><th>Last seen</th></tr></thead>
+            <tbody id="alert-rules">
+              <tr><td class="empty-row" colspan="4">Loading alerts…</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+      <section class="card">
+        <div class="card-heading">
+          <div><h2>Log types</h2><p class="card-subtitle">Source volume in this period</p></div>
+        </div>
+        <div id="source-chart-wrap">
+          <canvas id="source-chart" aria-label="Events by source"></canvas>
+          <div class="map-empty" id="source-empty">No events in this period.</div>
+        </div>
+      </section>
+    </div>
+
+    <section class="card" id="events-panel">
+      <div class="card-heading">
+        <div><h2>Live event feed</h2><p class="card-subtitle">Most recent events from connected agents</p></div>
+        <span class="card-note" id="feed-count">0 shown</span>
+      </div>
+      <div class="table-wrap">
+        <table class="event-table">
+          <thead><tr><th>Time</th><th>Host / source</th><th>Severity</th><th>Event</th></tr></thead>
+          <tbody id="events">
+            <tr><td class="empty-row" colspan="4">Waiting for events…</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+    <footer><span>SIEM live monitoring</span><span>Summary metrics cover the last 24 hours</span></footer>
   </main>
   <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.7/dist/chart.umd.min.js"></script>
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
   <script src="/static/dashboard.js"></script>
 </body>
 </html>

@@ -1,6 +1,7 @@
 import asyncio
 import tempfile
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import patch
 
@@ -8,7 +9,12 @@ from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
 import receiver.app as receiver_app
-from receiver.db import get_dashboard_events, init_db, insert_batch
+from receiver.db import (
+    get_dashboard_events,
+    get_dashboard_summary,
+    init_db,
+    insert_batch,
+)
 
 
 class DashboardAuthenticationTests(unittest.TestCase):
@@ -86,6 +92,7 @@ class DashboardAuthenticationTests(unittest.TestCase):
         )
         dashboard = self.client.get("/dashboard")
         events = self.client.get("/api/events")
+        summary = self.client.get("/api/summary")
         script = self.client.get("/static/dashboard.js")
 
         self.assertEqual(invalid.status_code, 401)
@@ -93,10 +100,12 @@ class DashboardAuthenticationTests(unittest.TestCase):
         self.assertIn("httponly", valid.headers["set-cookie"].lower())
         self.assertIn("samesite=strict", valid.headers["set-cookie"].lower())
         self.assertEqual(dashboard.status_code, 200)
-        self.assertIn("Live SIEM Dashboard", dashboard.text)
+        self.assertIn("Security overview", dashboard.text)
         self.assertEqual(events.status_code, 200)
+        self.assertEqual(summary.status_code, 200)
+        self.assertIn("event_count", summary.json())
         self.assertEqual(script.status_code, 200)
-        self.assertIn("chart.update('none')", script.text)
+        self.assertIn("update('none')", script.text)
 
     def test_tampered_session_cookie_is_rejected(self):
         self.client.post(
@@ -133,6 +142,7 @@ class DashboardReplayTests(unittest.IsolatedAsyncioTestCase):
                 },
             }
         ]
+        self.rules = rules
         await insert_batch(self.conn, records, rules)
 
     async def asyncTearDown(self):
@@ -152,6 +162,43 @@ class DashboardReplayTests(unittest.IsolatedAsyncioTestCase):
             ["RULE-DASHBOARD", "RULE-DASHBOARD"],
         )
         self.assertEqual(replayed[0]["payload"]["seq"], 2)
+
+    async def test_summary_counts_recent_events_alerts_and_sources(self):
+        summary = await get_dashboard_summary(self.conn)
+
+        self.assertEqual(summary["event_count"], 3)
+        self.assertEqual(summary["alert_count"], 3)
+        self.assertEqual(summary["high_alert_count"], 3)
+        self.assertEqual(summary["host_count"], 1)
+        self.assertEqual(summary["sources"], [{"source": "auth.log", "count": 3}])
+        self.assertEqual(sum(point["count"] for point in summary["timeline"]), 3)
+        self.assertEqual(summary["alert_rules"][0]["rule_id"], "RULE-DASHBOARD")
+        self.assertEqual(summary["geo_points"], [])
+
+    async def test_summary_maps_geoip_for_alert_triggering_sources(self):
+        record = self.make_record(4)
+        record["payload"].update(
+            geo_country="United States",
+            geo_lat=37.751,
+            geo_lon=-97.822,
+        )
+        await insert_batch(self.conn, [record], self.rules)
+
+        summary = await get_dashboard_summary(self.conn)
+
+        self.assertEqual(
+            summary["geo_points"],
+            [
+                {
+                    "src_ip": "192.0.2.4",
+                    "country": "United States",
+                    "city": None,
+                    "latitude": 37.751,
+                    "longitude": -97.822,
+                    "count": 1,
+                }
+            ],
+        )
 
     async def test_sse_stream_emits_replay_cursor_and_alerts(self):
         class ConnectedRequest:
@@ -219,8 +266,9 @@ class DashboardReplayTests(unittest.IsolatedAsyncioTestCase):
 
     @staticmethod
     def make_record(seq):
+        received_at = datetime.now(timezone.utc).isoformat()
         return {
-            "received_at": f"2026-12-24T00:00:0{seq}+00:00",
+            "received_at": received_at,
             "host": "dashboard-test",
             "source": "auth.log",
             "severity": "info",

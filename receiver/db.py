@@ -1,4 +1,5 @@
 import json
+import math
 import os
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -26,7 +27,8 @@ CREATE TABLE IF NOT EXISTS events (
     host TEXT,
     source TEXT,
     severity TEXT,
-    payload TEXT NOT NULL
+    payload TEXT NOT NULL,
+    event_key TEXT UNIQUE
 );
 """
 
@@ -42,7 +44,8 @@ CREATE TABLE IF NOT EXISTS archived_events (
     host TEXT,
     source TEXT,
     severity TEXT,
-    payload TEXT NOT NULL
+    payload TEXT NOT NULL,
+    event_key TEXT UNIQUE
 );
 """
 
@@ -110,12 +113,106 @@ ON alert_outbox (delivered_at, next_attempt_at, lease_until, id);
 """
 
 
+def _event_key(payload: Dict[str, Any]) -> Optional[str]:
+    if not isinstance(payload, dict):
+        return None
+    agent_id = payload.get("agent_id")
+    seq = payload.get("seq")
+    if isinstance(agent_id, str) and agent_id and isinstance(seq, int) and not isinstance(seq, bool) and seq >= 0:
+        return f"agent:{agent_id}:{seq}"
+    event_id = payload.get("event_id")
+    if isinstance(event_id, str) and event_id:
+        return f"event:{event_id}"
+    return None
+
+
+async def _ensure_event_key_column(conn: aiosqlite.Connection, table: str) -> None:
+    async with conn.execute(f"PRAGMA table_info({table})") as cursor:
+        columns = await cursor.fetchall()
+    if "event_key" not in {column[1] for column in columns}:
+        await conn.execute(f"ALTER TABLE {table} ADD COLUMN event_key TEXT")
+
+
+async def _backfill_event_keys(conn: aiosqlite.Connection, table: str) -> None:
+    id_column = "original_id" if table == "archived_events" else "id"
+    async with conn.execute(
+        f"SELECT {id_column}, payload FROM {table} WHERE event_key IS NULL"
+    ) as cursor:
+        rows = await cursor.fetchall()
+
+    updates = []
+    seen_keys: Dict[str, int] = {}
+    duplicate_ids = []
+    for row_id, payload_text in rows:
+        try:
+            payload = json.loads(payload_text)
+        except (json.JSONDecodeError, TypeError):
+            continue
+        event_key = _event_key(payload)
+        if event_key:
+            if event_key in seen_keys:
+                duplicate_ids.append(row_id)
+            else:
+                seen_keys[event_key] = row_id
+                updates.append((event_key, row_id))
+    if duplicate_ids:
+        placeholders = ",".join("?" for _ in duplicate_ids)
+        await conn.execute(
+            f"DELETE FROM {table} WHERE {id_column} IN ({placeholders})",
+            duplicate_ids,
+        )
+    if updates:
+        await conn.executemany(
+            f"UPDATE {table} SET event_key = ? WHERE {id_column} = ?",
+            updates,
+        )
+
+    if table == "events":
+        await conn.execute(
+            """
+            DELETE FROM events
+            WHERE event_key IS NOT NULL
+              AND id NOT IN (
+                  SELECT MIN(id) FROM events
+                  WHERE event_key IS NOT NULL
+                  GROUP BY event_key
+              )
+            """
+        )
+    elif table == "archived_events":
+        await conn.execute(
+            """
+            DELETE FROM archived_events
+            WHERE event_key IS NOT NULL
+              AND original_id NOT IN (
+                  SELECT MIN(original_id) FROM archived_events
+                  WHERE event_key IS NOT NULL
+                  GROUP BY event_key
+              )
+            """
+        )
+    await conn.commit()
+
+
+async def _create_event_key_index(
+    conn: aiosqlite.Connection, table: str
+) -> None:
+    await conn.execute(
+        f"CREATE UNIQUE INDEX IF NOT EXISTS idx_{table}_event_key "
+        f"ON {table}(event_key)"
+    )
+    await conn.commit()
+
+
 async def init_db(db_path: str = DB_PATH) -> aiosqlite.Connection:
     conn = await aiosqlite.connect(db_path)
     await conn.execute("PRAGMA busy_timeout=5000;")
     await conn.execute("PRAGMA journal_mode=WAL;")
     await conn.execute("PRAGMA synchronous=FULL;")
     await conn.execute(CREATE_TABLE_SQL)
+    await _ensure_event_key_column(conn, "events")
+    await _backfill_event_keys(conn, "events")
+    await _create_event_key_index(conn, "events")
     await conn.execute(CREATE_RETENTION_INDEX_SQL)
     await conn.execute(CREATE_ALERTS_TABLE_SQL)
     await conn.execute(CREATE_ALERT_DEDUP_TABLE_SQL)
@@ -138,10 +235,12 @@ async def insert_batch(
     observation_window = max_rule_window(rules)
     try:
         for item in batch:
+            event_key = _event_key(item["payload"])
             cursor = await conn.execute(
                 """
-                INSERT INTO events (received_at, host, source, severity, payload)
-                VALUES (?, ?, ?, ?, ?)
+                INSERT OR IGNORE INTO events
+                    (received_at, host, source, severity, payload, event_key)
+                VALUES (?, ?, ?, ?, ?, ?)
                 """,
                 (
                     item["received_at"],
@@ -149,8 +248,11 @@ async def insert_batch(
                     item.get("source"),
                     item.get("severity"),
                     json.dumps(item["payload"]),
+                    event_key,
                 ),
             )
+            if event_key and cursor.rowcount == 0:
+                continue
             if rules:
                 alerts.extend(
                     await _evaluate_event(
@@ -480,6 +582,158 @@ async def get_recent_dashboard_events(
     return await _dashboard_events_with_alerts(conn, rows)
 
 
+async def get_dashboard_summary(
+    conn: aiosqlite.Connection, now: Optional[datetime] = None
+) -> Dict[str, Any]:
+    current = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    cutoff = current - timedelta(hours=24)
+    cutoff_text = cutoff.isoformat()
+
+    async with conn.execute(
+        """
+        SELECT COUNT(*), COUNT(DISTINCT host)
+        FROM events
+        WHERE received_at >= ?
+        """,
+        (cutoff_text,),
+    ) as cursor:
+        event_count, host_count = await cursor.fetchone()
+
+    async with conn.execute(
+        """
+        SELECT COUNT(*),
+               COALESCE(SUM(CASE WHEN lower(severity) IN ('critical', 'high')
+                                 THEN 1 ELSE 0 END), 0)
+        FROM alerts
+        WHERE triggered_at >= ?
+        """,
+        (cutoff_text,),
+    ) as cursor:
+        alert_count, high_alert_count = await cursor.fetchone()
+
+    async with conn.execute(
+        """
+        SELECT COALESCE(source, 'unknown'), COUNT(*)
+        FROM events
+        WHERE received_at >= ?
+        GROUP BY COALESCE(source, 'unknown')
+        ORDER BY COUNT(*) DESC, 1
+        LIMIT 8
+        """,
+        (cutoff_text,),
+    ) as cursor:
+        sources = [
+            {"source": row[0], "count": row[1]}
+            for row in await cursor.fetchall()
+        ]
+
+    start_bucket = cutoff.replace(minute=0, second=0, microsecond=0)
+    end_bucket = current.replace(minute=0, second=0, microsecond=0)
+    buckets = []
+    bucket = start_bucket
+    while bucket <= end_bucket:
+        buckets.append(bucket)
+        bucket += timedelta(hours=1)
+    bucket_counts = {
+        value.strftime("%Y-%m-%dT%H:00:00Z"): 0 for value in buckets
+    }
+
+    async with conn.execute(
+        """
+        SELECT strftime('%Y-%m-%dT%H:00:00Z', received_at), COUNT(*)
+        FROM events
+        WHERE received_at >= ?
+        GROUP BY 1
+        """,
+        (cutoff_text,),
+    ) as cursor:
+        for label, count in await cursor.fetchall():
+            if label in bucket_counts:
+                bucket_counts[label] = count
+
+    async with conn.execute(
+        """
+        SELECT rule_id, title, severity, COUNT(*), MAX(triggered_at)
+        FROM alerts
+        WHERE triggered_at >= ?
+        GROUP BY rule_id, title, severity
+        ORDER BY COUNT(*) DESC, MAX(triggered_at) DESC
+        LIMIT 10
+        """,
+        (cutoff_text,),
+    ) as cursor:
+        alert_rules = [
+            {
+                "rule_id": row[0],
+                "title": row[1],
+                "severity": row[2],
+                "count": row[3],
+                "last_seen": row[4],
+            }
+            for row in await cursor.fetchall()
+        ]
+
+    async with conn.execute(
+        """
+        SELECT DISTINCT e.id, e.payload
+        FROM events AS e
+        JOIN alerts AS a ON a.trigger_event_id = e.id
+        WHERE e.received_at >= ?
+        ORDER BY e.id DESC
+        LIMIT 5000
+        """,
+        (cutoff_text,),
+    ) as cursor:
+        geo_rows = await cursor.fetchall()
+
+    geo_by_ip: Dict[str, Dict[str, Any]] = {}
+    for event_id, payload_text in geo_rows:
+        payload = json.loads(payload_text)
+        latitude = payload.get("geo_lat")
+        longitude = payload.get("geo_lon")
+        if (
+            isinstance(latitude, bool)
+            or not isinstance(latitude, (int, float))
+            or not math.isfinite(latitude)
+            or not -90 <= latitude <= 90
+            or isinstance(longitude, bool)
+            or not isinstance(longitude, (int, float))
+            or not math.isfinite(longitude)
+            or not -180 <= longitude <= 180
+        ):
+            continue
+
+        source_ip = payload.get("src_ip")
+        key = source_ip if isinstance(source_ip, str) and source_ip else str(event_id)
+        if key in geo_by_ip:
+            geo_by_ip[key]["count"] += 1
+        elif len(geo_by_ip) < 200:
+            geo_by_ip[key] = {
+                "src_ip": source_ip if isinstance(source_ip, str) else None,
+                "country": payload.get("geo_country") or "unknown",
+                "city": payload.get("geo_city"),
+                "latitude": latitude,
+                "longitude": longitude,
+                "count": 1,
+            }
+
+    return {
+        "window_start": cutoff_text,
+        "window_end": current.isoformat(),
+        "event_count": event_count,
+        "alert_count": alert_count,
+        "high_alert_count": high_alert_count,
+        "host_count": host_count,
+        "timeline": [
+            {"bucket": label, "count": count}
+            for label, count in bucket_counts.items()
+        ],
+        "sources": sources,
+        "alert_rules": alert_rules,
+        "geo_points": list(geo_by_ip.values()),
+    }
+
+
 async def _dashboard_events_with_alerts(
     conn: aiosqlite.Connection, rows: Sequence[Sequence[Any]]
 ) -> List[Dict[str, Any]]:
@@ -550,7 +804,13 @@ async def archive_expired_events(
             for conn in (live_conn, archive_conn):
                 await conn.execute("PRAGMA busy_timeout=5000;")
                 await conn.execute("PRAGMA synchronous=FULL;")
+            await _ensure_event_key_column(live_conn, "events")
+            await _backfill_event_keys(live_conn, "events")
+            await _create_event_key_index(live_conn, "events")
             await archive_conn.execute(CREATE_ARCHIVE_TABLE_SQL)
+            await _ensure_event_key_column(archive_conn, "archived_events")
+            await _backfill_event_keys(archive_conn, "archived_events")
+            await _create_event_key_index(archive_conn, "archived_events")
             await archive_conn.commit()
 
             archived = 0
@@ -558,7 +818,7 @@ async def archive_expired_events(
                 await live_conn.execute("BEGIN IMMEDIATE;")
                 async with live_conn.execute(
                     """
-                    SELECT id, received_at, host, source, severity, payload
+                    SELECT id, received_at, host, source, severity, payload, event_key
                     FROM events
                     WHERE received_at < ?
                     ORDER BY received_at, id
@@ -576,8 +836,8 @@ async def archive_expired_events(
                     await archive_conn.executemany(
                         """
                         INSERT OR IGNORE INTO archived_events
-                            (original_id, received_at, host, source, severity, payload)
-                        VALUES (?, ?, ?, ?, ?, ?)
+                            (original_id, received_at, host, source, severity, payload, event_key)
+                        VALUES (?, ?, ?, ?, ?, ?, ?)
                         """,
                         rows,
                     )

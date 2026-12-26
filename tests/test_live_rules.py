@@ -13,7 +13,7 @@ from receiver.detection import load_rules, normalize_event
 
 class EventNormalizationTests(unittest.TestCase):
     def test_loads_repository_rules(self):
-        self.assertEqual(len(load_rules()), 8)
+        self.assertEqual(len(load_rules()), 10)
 
     def test_normalizes_failed_ssh_authentication(self):
         event = normalize_event(
@@ -48,6 +48,62 @@ class EventNormalizationTests(unittest.TestCase):
         self.assertEqual(event["path"], "/.env")
         self.assertEqual(event["status_code"], 404)
         self.assertEqual(event["user_agent"], "Nikto/2.5.0")
+
+    def test_normalizes_nginx_combined_access_line(self):
+        event = normalize_event(
+            {
+                "source": "nginx",
+                "raw_msg": (
+                    '192.0.2.30 - - [24/Dec/2026:00:00:00 +0100] '
+                    '"POST /login HTTP/1.1" 401 12 "-" "curl/8.0"'
+                ),
+            }
+        )
+
+        self.assertEqual(event["event_type"], "http_request")
+        self.assertEqual(event["method"], "POST")
+        self.assertEqual(event["path"], "/login")
+        self.assertEqual(event["status_code"], 401)
+
+    def test_normalizes_failed_sudo_authentication_but_not_success(self):
+        failed = normalize_event(
+            {
+                "raw_msg": (
+                    "sudo: pam_unix(sudo:auth): authentication failure; "
+                    "logname=alice uid=1000 euid=0 tty=/dev/pts/0 user=root"
+                )
+            },
+            "auth.log",
+        )
+        successful_session = normalize_event(
+            {
+                "raw_msg": (
+                    "sudo: pam_unix(sudo:session): session opened for user root"
+                )
+            },
+            "auth.log",
+        )
+
+        self.assertEqual(failed["event_type"], "auth_failure")
+        self.assertEqual(failed["service"], "sudo")
+        self.assertIsNone(successful_session)
+
+    def test_normalizes_windows_failed_logon_and_source_address(self):
+        event = normalize_event(
+            {
+                "raw_msg": (
+                    "Windows Event Log channel=Security event_id=4625 "
+                    "record_id=51 provider=Microsoft-Windows-Security-Auditing "
+                    "An account failed to log on.\n"
+                    "Source Network Address: 192.0.2.40"
+                )
+            },
+            "windows",
+        )
+
+        self.assertEqual(event["event_type"], "auth_failure")
+        self.assertEqual(event["service"], "windows")
+        self.assertEqual(event["source_ip"], "192.0.2.40")
 
 
 class PersistentAlertTests(unittest.IsolatedAsyncioTestCase):
@@ -102,6 +158,46 @@ class PersistentAlertTests(unittest.IsolatedAsyncioTestCase):
         stored_alerts = await get_alerts(self.conn)
         self.assertEqual(len(stored_alerts), 2)
 
+    async def test_sudo_and_windows_bruteforce_rules_create_live_alerts(self):
+        start = datetime(2026, 12, 24, tzinfo=timezone.utc)
+        batch = []
+        for seq in range(1, 11):
+            received_at = start + timedelta(seconds=seq)
+            batch.extend(
+                [
+                    self.make_parser_record(
+                        seq,
+                        received_at,
+                        "auth.log",
+                        (
+                            "sudo: pam_unix(sudo:auth): authentication failure; "
+                            "rhost="
+                        ),
+                    ),
+                    self.make_parser_record(
+                        seq + 10,
+                        received_at,
+                        "windows",
+                        (
+                            "Windows Event Log channel=Security event_id=4625 "
+                            "An account failed to log on. "
+                            "Source Network Address: -"
+                        ),
+                    ),
+                ]
+            )
+
+        alerts = await insert_batch(self.conn, batch, load_rules())
+
+        self.assertEqual(
+            {alert["rule_id"] for alert in alerts},
+            {"RULE-009", "RULE-010"},
+        )
+        self.assertTrue(all(alert["src_ip"] == "unknown" for alert in alerts))
+        self.assertTrue(
+            all("grouped by agent_id=parser-rule-test" in alert["detail"] for alert in alerts)
+        )
+
     @staticmethod
     def make_record(received_at, seq):
         return {
@@ -119,6 +215,22 @@ class PersistentAlertTests(unittest.IsolatedAsyncioTestCase):
                 "service": "ssh",
                 "source_ip": "192.0.2.55",
                 "src_ip": "192.0.2.55",
+            },
+        }
+
+    @staticmethod
+    def make_parser_record(seq, received_at, source, raw_msg):
+        return {
+            "received_at": received_at.isoformat(),
+            "host": "parser-rule-test",
+            "source": source,
+            "severity": "info",
+            "payload": {
+                "agent_id": "parser-rule-test",
+                "seq": seq,
+                "ts_utc": received_at.isoformat(),
+                "source": source,
+                "raw_msg": raw_msg,
             },
         }
 

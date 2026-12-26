@@ -1,0 +1,15 @@
+# RULE-010
+id: RULE-010
+title: Windows Failed Logon Brute Force
+severity: high
+mitre_tactic: TA0006
+mitre_name: Credential Access
+group_by:
+  - source_ip
+  - agent_id
+condition:
+  event_type: auth_failure
+  service: windows
+  threshold: 10
+  window_seconds: 60
+description: Detects repeated Windows Security Event ID 4625 failures from the same source.

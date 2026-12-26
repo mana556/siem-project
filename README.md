@@ -102,13 +102,15 @@ The GeoIP capture shows a tested alert source mapped to its approximate location
 **Status: Live rule evaluation implemented**
 
 - Done:
-  - Eight YAML detection rules in [rules/](rules/) cover SSH, HTTP, FTP, Nikto, web 404, method enumeration, and port scanning.
+  - Ten YAML detection rules in [rules/](rules/) cover SSH, HTTP, FTP, sudo, Windows failed logons, Nikto, web 404, method enumeration, and port scanning.
   - Rules include severity, MITRE tactic and description metadata.
   - The receiver loads rules at startup and evaluates normalized events in the same SQLite transaction as event ingestion.
-  - Alerts are persisted and available through `GET /alerts`; `python rules/test_rules_replay.py` sends synthetic events through live ingestion and verifies all eight rules (set `SIEM_INGEST_TOKEN` first).
+  - Raw-message normalization covers SSH/FTP and sudo authentication failures, Windows Security failed-logon Event ID 4625, and Apache/Nginx combined access logs; structured event fields remain supported.
+  - Sudo and Windows brute-force rules group by source IP when present, then fall back to `agent_id` for local events without a remote address.
+  - Alerts are persisted and available through `GET /alerts`; `python rules/test_rules_replay.py` sends synthetic events through live ingestion and verifies the eight scenarios in its replay (set `SIEM_INGEST_TOKEN` first). Focused tests cover the sudo and Windows brute-force rules.
   - When configured, a generic HTTP webhook receives alerts from a SQLite outbox committed with the alert. Failed deliveries retry with exponential backoff; an optional bearer token is supported.
 - Missing / next:
-  - Raw-message normalization currently supports SSH/FTP authentication failures and Apache-style access lines; other event types need structured fields or additional parsers.
+  - Additional Windows Security event IDs and custom Nginx log formats need explicit parsers or structured event fields.
   - Delivery is at-least-once; webhook consumers should honor the stable `Idempotency-Key` header to avoid duplicates if the receiver restarts after a successful POST but before recording delivery.
   - Vendor-specific ticketing integrations and alert routing are not configured.
 

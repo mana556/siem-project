@@ -296,10 +296,6 @@ async def _evaluate_event(
     if not event:
         return []
 
-    src_ip = event.get("source_ip")
-    if not isinstance(src_ip, str) or not src_ip:
-        return []
-
     observed_at = datetime.fromisoformat(received_at).astimezone(timezone.utc)
     observed_text = observed_at.isoformat()
     generated = []
@@ -307,6 +303,28 @@ async def _evaluate_event(
         condition = rule["condition"]
         if not event_matches_rule(event, condition):
             continue
+
+        source_ip = event.get("source_ip")
+        if not isinstance(source_ip, str) or not source_ip:
+            source_ip = None
+        group_by = rule.get("group_by", ["source_ip"])
+        if isinstance(group_by, str):
+            group_by = [group_by]
+        group_field = None
+        group_value = None
+        for field in group_by:
+            value = source_ip if field == "source_ip" else event.get(field)
+            if isinstance(value, str) and value:
+                group_field = field
+                group_value = value
+                break
+        if group_field is None or group_value is None:
+            continue
+        group_key = (
+            group_value
+            if group_field == "source_ip"
+            else f"{group_field}:{group_value}"
+        )
 
         dst_port = event.get("dst_port")
         if dst_port is not None:
@@ -321,7 +339,7 @@ async def _evaluate_event(
                 (rule_id, src_ip, event_id, observed_at, dst_port)
             VALUES (?, ?, ?, ?, ?)
             """,
-            (rule["id"], src_ip, event_id, observed_text, dst_port),
+            (rule["id"], group_key, event_id, observed_text, dst_port),
         )
 
         window = condition.get("window_seconds", 60)
@@ -333,7 +351,7 @@ async def _evaluate_event(
                 FROM rule_observations
                 WHERE rule_id = ? AND src_ip = ? AND observed_at >= ?
                 """,
-                (rule["id"], src_ip, cutoff),
+                (rule["id"], group_key, cutoff),
             ) as cursor:
                 count, distinct_ports = await cursor.fetchone()
             threshold_met = (
@@ -349,7 +367,7 @@ async def _evaluate_event(
                 FROM rule_observations
                 WHERE rule_id = ? AND src_ip = ? AND observed_at >= ?
                 """,
-                (rule["id"], src_ip, cutoff),
+                (rule["id"], group_key, cutoff),
             ) as cursor:
                 count = (await cursor.fetchone())[0]
             threshold_met = count >= condition.get("threshold", 1)
@@ -363,7 +381,7 @@ async def _evaluate_event(
             SELECT last_alerted_at FROM alert_dedup
             WHERE rule_id = ? AND src_ip = ?
             """,
-            (rule["id"], src_ip),
+            (rule["id"], group_key),
         ) as cursor:
             last_alerted = await cursor.fetchone()
         if last_alerted:
@@ -378,8 +396,12 @@ async def _evaluate_event(
             "title": rule["title"],
             "severity": rule["severity"],
             "mitre_tactic": rule.get("mitre_tactic"),
-            "src_ip": src_ip,
-            "detail": detail,
+            "src_ip": source_ip or "unknown",
+            "detail": (
+                f"{detail} (grouped by {group_field}={group_value})"
+                if group_field != "source_ip"
+                else detail
+            ),
             "triggered_at": observed_text,
             "trigger_event_id": event_id,
         }
@@ -409,7 +431,7 @@ async def _evaluate_event(
             ON CONFLICT(rule_id, src_ip)
             DO UPDATE SET last_alerted_at = excluded.last_alerted_at
             """,
-            (rule["id"], src_ip, observed_text),
+            (rule["id"], group_key, observed_text),
         )
         if webhook_enabled:
             now_text = datetime.now(timezone.utc).isoformat()

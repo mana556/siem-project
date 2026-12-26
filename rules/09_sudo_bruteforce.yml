@@ -1,0 +1,15 @@
+# RULE-009
+id: RULE-009
+title: Sudo Authentication Brute Force
+severity: high
+mitre_tactic: TA0006
+mitre_name: Credential Access
+group_by:
+  - source_ip
+  - agent_id
+condition:
+  event_type: auth_failure
+  service: sudo
+  threshold: 10
+  window_seconds: 60
+description: Detects repeated failed sudo authentication attempts from the same source.

@@ -19,6 +19,12 @@ class SharedEventSchemaTests(unittest.TestCase):
 
         self.assertEqual(set(event.to_dict()), set(REQUIRED_FIELDS))
 
+    def test_nginx_is_an_allowed_event_source(self):
+        event = self._base_event()
+        event["source"] = "nginx"
+
+        self.assertEqual(validate(event).source, "nginx")
+
     def test_receiver_enrichment_fields_are_part_of_the_contract(self):
         event = self._base_event()
         event["raw_msg"] = "connection from 100.100.20.30"

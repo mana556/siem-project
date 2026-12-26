@@ -1,3 +1,4 @@
+import ipaddress
 import re
 from pathlib import Path
 
@@ -5,7 +6,8 @@ import yaml
 
 
 RULES_DIR = Path(__file__).resolve().parent.parent / "rules"
-HTTP_SOURCES = {"web", "apache2", "apache_access"}
+GROUP_BY_FIELDS = {"source_ip", "agent_id"}
+HTTP_SOURCES = {"web", "apache2", "apache_access", "nginx"}
 ACCESS_REQUEST_RE = re.compile(
     r'"(?P<method>[A-Z]+)\s+(?P<path>\S+)(?:\s+HTTP/[^"]+)?'
     r'"\s+(?P<status>\d{3})(?:\s|$)',
@@ -18,6 +20,20 @@ SSH_FAILURE_RE = re.compile(
 )
 FTP_FAILURE_RE = re.compile(
     r"\b(?:ftp|vsftpd|proftpd)\b.*\b(?:fail(?:ed|ure)?|invalid|authentication failure)\b",
+    re.IGNORECASE,
+)
+SUDO_FAILURE_RE = re.compile(
+    r"(?:\bsudo(?:\[\d+\])?:.*\b(?:authentication failure|incorrect password"
+    r"|not in (?:the )?sudoers)\b|\bpam_unix\(sudo:auth\):.*"
+    r"\bauthentication failure\b)",
+    re.IGNORECASE,
+)
+WINDOWS_LOGON_FAILURE_RE = re.compile(
+    r"\b(?:event_id\s*=\s*4625|event\s+id\s*:\s*4625)\b",
+    re.IGNORECASE,
+)
+WINDOWS_SOURCE_ADDRESS_RE = re.compile(
+    r"\bSource Network Address\s*:\s*(?P<address>[0-9a-f:.]+)",
     re.IGNORECASE,
 )
 
@@ -36,6 +52,18 @@ def load_rules(directory=RULES_DIR):
             condition.get("event_type"), str
         ):
             raise ValueError(f"Rule has an invalid condition: {path}")
+        group_by = rule.get("group_by", ["source_ip"])
+        if isinstance(group_by, str):
+            group_by = [group_by]
+        if (
+            not isinstance(group_by, list)
+            or not group_by
+            or any(
+                not isinstance(field, str) or field not in GROUP_BY_FIELDS
+                for field in group_by
+            )
+        ):
+            raise ValueError(f"Rule has an invalid group_by: {path}")
         window = condition.get("window_seconds", 60)
         threshold = condition.get(
             "distinct_ports_threshold", condition.get("threshold", 1)
@@ -66,6 +94,22 @@ def normalize_event(payload, outer_source=None):
 
     if FTP_FAILURE_RE.search(raw_msg):
         event.update(event_type="auth_failure", service="ftp")
+        return event
+
+    if SUDO_FAILURE_RE.search(raw_msg):
+        event.update(event_type="auth_failure", service="sudo")
+        return event
+
+    if source == "windows" and WINDOWS_LOGON_FAILURE_RE.search(raw_msg):
+        event.update(event_type="auth_failure", service="windows")
+        address = WINDOWS_SOURCE_ADDRESS_RE.search(raw_msg)
+        if address:
+            try:
+                event["source_ip"] = str(
+                    ipaddress.ip_address(address.group("address"))
+                )
+            except ValueError:
+                pass
         return event
 
     if source in HTTP_SOURCES or ACCESS_REQUEST_RE.search(raw_msg):

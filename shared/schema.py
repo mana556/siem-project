@@ -8,7 +8,16 @@ from typing import Optional
 
 REQUIRED_FIELDS = ["agent_id", "seq", "ts_utc", "source", "raw_msg"]
 OPTIONAL_FIELDS = ["src_ip", "geo_country", "geo_city", "geo_lat", "geo_lon"]
-ALLOWED_SOURCES = {"auth.log", "syslog", "web", "windows", "app", "apache2", "apache_access"}
+ALLOWED_SOURCES = {
+    "auth.log",
+    "syslog",
+    "web",
+    "windows",
+    "app",
+    "apache2",
+    "apache_access",
+    "nginx",
+}
 
 
 @dataclass

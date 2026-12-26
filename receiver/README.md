@@ -89,7 +89,17 @@ event should receive `202 Accepted`. `401` indicates a token mismatch, while
 
 ## Live rules and alerts
 
-The receiver loads YAML rules from `rules\` at startup. It evaluates supported raw SSH/FTP authentication failures and Apache access lines, as well as events carrying normalized fields such as `event_type`, `service`, `status_code`, and `dst_port`. Rule observations, alerts, and the 60-second per-rule/per-source-IP deduplication state are stored in SQLite.
+The receiver loads YAML rules from `rules\` at startup. Raw-message normalization
+supports SSH/FTP and sudo authentication failures, Windows Security failed-logon
+Event ID 4625, and Apache/Nginx combined access lines. Events may also supply
+normalized fields such as `event_type`, `service`, `status_code`, and `dst_port`.
+Rule observations, alerts, and the 60-second per-rule/per-source-IP
+deduplication state are stored in SQLite.
+
+Rules group by `source_ip` by default. A rule can specify
+`group_by: [source_ip, agent_id]` to use the agent as a fallback when a local
+event has no source IP. These fallback alerts show `src_ip: "unknown"` and
+include the grouping agent in the alert detail.
 
 List recent alerts with:
 ```powershell

@@ -2,18 +2,29 @@
 
 ## Architecture & Component Pipeline
 
+```mermaid
+flowchart LR
+    Agent["Agents\nCollectors + SQLite spool"] -->|"Bearer-auth HTTP/HTTPS"| Ingest["FastAPI /ingest\nvalidate + enrich"]
+    Ingest --> Queue["Per-worker async queue"]
+    Queue --> Writer["Batch SQLite writer"]
+    Rules["YAML detection rules"] --> Evaluate["Live rule evaluation"]
+    Writer --> SQLite["SQLite\nevents + alerts + dedup + webhook outbox"]
+    Evaluate --> SQLite
+    SQLite --> Dashboard["Dashboard / SSE"]
+    SQLite --> API["Health + alerts API"]
+    SQLite --> Webhook["Optional alert webhook"]
 ```
-[ Agents ] ──HTTPS/localhost HTTP──> [ FastAPI /ingest: auth, validate, enrich ]
-                                                   │
-                                  [ Per-worker queue + live YAML rule evaluation ]
-                                                   │
-                             [ SQLite events, observations, alerts, webhook outbox ]
-                                     ▲                                │
-                              [ YAML rules ]                         ▼
-                                                   [ Optional webhook worker ]
 
-                           GET /health and GET /alerts read receiver status/data
-```
+## Dashboard & Alert Screenshots
+
+The replay capture shows the live dashboard with event summary cards, a rule alert table,
+hourly activity chart, source breakdown, and the alert-origin GeoIP map.
+
+![Rule replay dashboard](screenshots/01-rule-replay.png)
+
+The GeoIP capture shows a tested alert source mapped to its approximate location.
+
+![Alert source GeoIP map](screenshots/02-requested-ip-location.png)
 
 ## User stories and implementation status
 
@@ -41,10 +52,10 @@
   - Multiple workers can write to the same local SQLite WAL database; SQLite serializes commits across connections.
   - `/ingest` acknowledges only after commit; SQLite uses `synchronous=FULL`.
   - Burst test delivers 300 events using `SIEM_INGEST_TOKEN`; remote test URLs must use HTTPS.
+  - Validated agent events use a unique `agent_id + seq` SQLite key, so an at-least-once retry is stored once. Existing duplicate live/archive rows are removed during database initialization.
   - Expired live events are archived daily after 90 days to `receiver/archive/events_archive.db`, then removed from the live `events` table.
   - Live health check on 2026-12-24 returned `status=ok` with `queue_depth=0`.
 - Missing / next:
-  - A commit whose response is lost can be retried and stored twice; idempotent event keys are a future improvement.
   - SQLite coordination is limited to workers on one host using the same local database file; multi-host deployments need a shared queue/database such as Redis plus a central event store.
   - No off-host backup or archive-retention policy is implemented. The archive database grows over time, and SQLite may retain freed pages in the live database file.
 
@@ -70,14 +81,21 @@
 
 ### US4 - Enrichment, GeoIP & Alert Deduplication
 
-**Status: Partial**
+**Status: Implemented**
 
 - Done:
   - Raw-message IPv4 extraction, private/Tailscale handling, and GeoIP lookup when `geoip2` and a GeoLite2 City database are available in [receiver/enrich.py](receiver/enrich.py).
   - Country names are returned for public IPs found in the database; private addresses are marked `private`.
   - Live rule alerts are deduplicated by rule and source IP for 60 seconds; alert and deduplication state are stored in SQLite and survive receiver restarts.
-- Missing / next:
-  - GeoIP data is an external optional dependency; document its acquisition, update, and configured path. Missing data or the library results in `unknown`.
+- Setup:
+  - Optional GeoIP enrichment requires `geoip2` and a MaxMind GeoLite2 City `.mmdb` database.
+  - Create a free MaxMind account, download the GeoLite2 City MMDB, and place it at `data\GeoLite2-City.mmdb` (or another local path).
+  - Set `SIEM_GEOIP_DB_PATH` to the full database path if it is not in the default location:
+    ```powershell
+    pip install geoip2
+    $env:SIEM_GEOIP_DB_PATH = "E:\siem-data\GeoLite2-City.mmdb"
+    ```
+  - If `geoip2` is missing, the file is missing, or a lookup fails, enrichment continues gracefully and reports `geo_country=unknown` (private addresses report `private`).
 
 ### US5 - 8+ MITRE ATT&CK YAML detection rules
 

@@ -150,9 +150,23 @@ restore the tab's connection; it should receive the events it missed.
 
 ### Test the GeoIP attacker map
 
-The map needs the optional `geoip2` package and a GeoLite2 City database. The
-default database path is `data\GeoLite2-City.mmdb`; override it with
-`SIEM_GEOIP_DB_PATH` if needed. Do not commit the database file.
+GeoIP enrichment is optional. To enable it:
+
+1. Install the Python package:
+   ```powershell
+   pip install geoip2
+   ```
+2. Create a MaxMind account, download **GeoLite2 City** in MMDB format, and
+   extract a local copy of `GeoLite2-City.mmdb`.
+3. Place it at `data\GeoLite2-City.mmdb` from the repository root, or set:
+   ```powershell
+   $env:SIEM_GEOIP_DB_PATH = "E:\siem-data\GeoLite2-City.mmdb"
+   ```
+
+The default path is `data\GeoLite2-City.mmdb`. Do not commit the database file.
+Missing `geoip2`, a missing database, or a failed lookup is non-fatal: public
+IPs fall back to `geo_country=unknown`, and private/Tailscale addresses use
+`geo_country=private`.
 
 With the local receiver running, send 12 synthetic SSH-failure events for a
 test source IP. This posts only to the loopback receiver; it does not connect

@@ -67,6 +67,31 @@ class DurableIngestTests(unittest.IsolatedAsyncioTestCase):
                 with contextlib.suppress(asyncio.CancelledError):
                     await writer
 
+    async def test_duplicate_agent_sequence_is_stored_once(self):
+        record = {
+            "received_at": "2026-12-23T00:00:00+00:00",
+            "host": "persistence-test",
+            "source": "app",
+            "severity": "info",
+            "payload": {
+                "agent_id": "persistence-test",
+                "seq": 7,
+                "ts_utc": "2026-12-23T00:00:00Z",
+                "source": "app",
+                "raw_msg": "duplicate retry",
+            },
+        }
+
+        await insert_batch(self.conn, [record])
+        await insert_batch(self.conn, [record])
+
+        self.assertEqual((await get_stats(self.conn))["count"], 1)
+        async with self.conn.execute(
+            "SELECT event_key FROM events"
+        ) as cursor:
+            row = await cursor.fetchone()
+        self.assertEqual(row[0], "agent:persistence-test:7")
+
     async def test_database_failure_returns_retryable_service_unavailable(self):
         async def fail_insert(
             conn, batch, rules=(), webhook_enabled=False

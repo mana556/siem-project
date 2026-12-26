@@ -27,7 +27,8 @@ CREATE TABLE IF NOT EXISTS events (
     host TEXT,
     source TEXT,
     severity TEXT,
-    payload TEXT NOT NULL
+    payload TEXT NOT NULL,
+    event_key TEXT UNIQUE
 );
 """
 
@@ -43,7 +44,8 @@ CREATE TABLE IF NOT EXISTS archived_events (
     host TEXT,
     source TEXT,
     severity TEXT,
-    payload TEXT NOT NULL
+    payload TEXT NOT NULL,
+    event_key TEXT UNIQUE
 );
 """
 
@@ -111,12 +113,106 @@ ON alert_outbox (delivered_at, next_attempt_at, lease_until, id);
 """
 
 
+def _event_key(payload: Dict[str, Any]) -> Optional[str]:
+    if not isinstance(payload, dict):
+        return None
+    agent_id = payload.get("agent_id")
+    seq = payload.get("seq")
+    if isinstance(agent_id, str) and agent_id and isinstance(seq, int) and not isinstance(seq, bool) and seq >= 0:
+        return f"agent:{agent_id}:{seq}"
+    event_id = payload.get("event_id")
+    if isinstance(event_id, str) and event_id:
+        return f"event:{event_id}"
+    return None
+
+
+async def _ensure_event_key_column(conn: aiosqlite.Connection, table: str) -> None:
+    async with conn.execute(f"PRAGMA table_info({table})") as cursor:
+        columns = await cursor.fetchall()
+    if "event_key" not in {column[1] for column in columns}:
+        await conn.execute(f"ALTER TABLE {table} ADD COLUMN event_key TEXT")
+
+
+async def _backfill_event_keys(conn: aiosqlite.Connection, table: str) -> None:
+    id_column = "original_id" if table == "archived_events" else "id"
+    async with conn.execute(
+        f"SELECT {id_column}, payload FROM {table} WHERE event_key IS NULL"
+    ) as cursor:
+        rows = await cursor.fetchall()
+
+    updates = []
+    seen_keys: Dict[str, int] = {}
+    duplicate_ids = []
+    for row_id, payload_text in rows:
+        try:
+            payload = json.loads(payload_text)
+        except (json.JSONDecodeError, TypeError):
+            continue
+        event_key = _event_key(payload)
+        if event_key:
+            if event_key in seen_keys:
+                duplicate_ids.append(row_id)
+            else:
+                seen_keys[event_key] = row_id
+                updates.append((event_key, row_id))
+    if duplicate_ids:
+        placeholders = ",".join("?" for _ in duplicate_ids)
+        await conn.execute(
+            f"DELETE FROM {table} WHERE {id_column} IN ({placeholders})",
+            duplicate_ids,
+        )
+    if updates:
+        await conn.executemany(
+            f"UPDATE {table} SET event_key = ? WHERE {id_column} = ?",
+            updates,
+        )
+
+    if table == "events":
+        await conn.execute(
+            """
+            DELETE FROM events
+            WHERE event_key IS NOT NULL
+              AND id NOT IN (
+                  SELECT MIN(id) FROM events
+                  WHERE event_key IS NOT NULL
+                  GROUP BY event_key
+              )
+            """
+        )
+    elif table == "archived_events":
+        await conn.execute(
+            """
+            DELETE FROM archived_events
+            WHERE event_key IS NOT NULL
+              AND original_id NOT IN (
+                  SELECT MIN(original_id) FROM archived_events
+                  WHERE event_key IS NOT NULL
+                  GROUP BY event_key
+              )
+            """
+        )
+    await conn.commit()
+
+
+async def _create_event_key_index(
+    conn: aiosqlite.Connection, table: str
+) -> None:
+    await conn.execute(
+        f"CREATE UNIQUE INDEX IF NOT EXISTS idx_{table}_event_key "
+        f"ON {table}(event_key)"
+    )
+    await conn.commit()
+
+
 async def init_db(db_path: str = DB_PATH) -> aiosqlite.Connection:
     conn = await aiosqlite.connect(db_path)
     await conn.execute("PRAGMA busy_timeout=5000;")
     await conn.execute("PRAGMA journal_mode=WAL;")
     await conn.execute("PRAGMA synchronous=FULL;")
     await conn.execute(CREATE_TABLE_SQL)
+    await _ensure_event_key_column(conn, "events")
+    await _backfill_event_keys(conn, "events")
+    await _create_event_key_index(conn, "events")
     await conn.execute(CREATE_RETENTION_INDEX_SQL)
     await conn.execute(CREATE_ALERTS_TABLE_SQL)
     await conn.execute(CREATE_ALERT_DEDUP_TABLE_SQL)
@@ -139,10 +235,12 @@ async def insert_batch(
     observation_window = max_rule_window(rules)
     try:
         for item in batch:
+            event_key = _event_key(item["payload"])
             cursor = await conn.execute(
                 """
-                INSERT INTO events (received_at, host, source, severity, payload)
-                VALUES (?, ?, ?, ?, ?)
+                INSERT OR IGNORE INTO events
+                    (received_at, host, source, severity, payload, event_key)
+                VALUES (?, ?, ?, ?, ?, ?)
                 """,
                 (
                     item["received_at"],
@@ -150,8 +248,11 @@ async def insert_batch(
                     item.get("source"),
                     item.get("severity"),
                     json.dumps(item["payload"]),
+                    event_key,
                 ),
             )
+            if event_key and cursor.rowcount == 0:
+                continue
             if rules:
                 alerts.extend(
                     await _evaluate_event(
@@ -703,7 +804,13 @@ async def archive_expired_events(
             for conn in (live_conn, archive_conn):
                 await conn.execute("PRAGMA busy_timeout=5000;")
                 await conn.execute("PRAGMA synchronous=FULL;")
+            await _ensure_event_key_column(live_conn, "events")
+            await _backfill_event_keys(live_conn, "events")
+            await _create_event_key_index(live_conn, "events")
             await archive_conn.execute(CREATE_ARCHIVE_TABLE_SQL)
+            await _ensure_event_key_column(archive_conn, "archived_events")
+            await _backfill_event_keys(archive_conn, "archived_events")
+            await _create_event_key_index(archive_conn, "archived_events")
             await archive_conn.commit()
 
             archived = 0
@@ -711,7 +818,7 @@ async def archive_expired_events(
                 await live_conn.execute("BEGIN IMMEDIATE;")
                 async with live_conn.execute(
                     """
-                    SELECT id, received_at, host, source, severity, payload
+                    SELECT id, received_at, host, source, severity, payload, event_key
                     FROM events
                     WHERE received_at < ?
                     ORDER BY received_at, id
@@ -729,8 +836,8 @@ async def archive_expired_events(
                     await archive_conn.executemany(
                         """
                         INSERT OR IGNORE INTO archived_events
-                            (original_id, received_at, host, source, severity, payload)
-                        VALUES (?, ?, ?, ?, ?, ?)
+                            (original_id, received_at, host, source, severity, payload, event_key)
+                        VALUES (?, ?, ?, ?, ?, ?, ?)
                         """,
                         rows,
                     )
